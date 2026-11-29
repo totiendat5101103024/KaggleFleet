@@ -104,6 +104,8 @@ class RunOptions:
     auto_download: bool = True
     watch: bool = False
     timeout: int = 3600
+    strip_outputs: bool = False
+    force: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -126,6 +128,8 @@ class RunOptions:
             auto_download=data.get("auto_download", True),
             watch=data.get("watch", False),
             timeout=data.get("timeout", 3600),
+            strip_outputs=data.get("strip_outputs", False),
+            force=data.get("force", False),
         )
 
 
@@ -155,6 +159,8 @@ class JobRecord:
     exit_code: int | None = None
     error_message: str | None = None
     last_log_snippet: str | None = None
+    auto_routed: bool = False              # account picked by `--account auto`
+    preflight_warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -186,4 +192,6 @@ class JobRecord:
             exit_code=data.get("exit_code"),
             error_message=data.get("error_message"),
             last_log_snippet=data.get("last_log_snippet"),
+            auto_routed=bool(data.get("auto_routed", False)),
+            preflight_warnings=list(data.get("preflight_warnings") or []),
         )

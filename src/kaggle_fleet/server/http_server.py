@@ -27,6 +27,7 @@ from .api_handlers import ApiDispatcher
 from ..account_manager import AccountManager
 from ..notebook_manager import NotebookManager
 from ..kaggle_runner import KaggleRunner
+from ..notifications import get_notifier
 from ..storage import StorageEngine
 
 
@@ -243,6 +244,7 @@ class KaggleFleetServer:
             notebook_manager=self.notebook_manager,
             storage=self.storage,
             outputs_dir=outputs_dir,
+            notifier=get_notifier(self.storage.base_dir / "notifications.json"),
         )
 
         self.dispatcher = ApiDispatcher(

@@ -14,7 +14,7 @@ from .. import __version__, config
 from ..account_manager import AccountManager
 from ..models import JobStatus, RunOptions
 from ..notebook_manager import NotebookManager
-from ..kaggle_runner import KaggleRunner, empty_usage, quota_info
+from ..kaggle_runner import KaggleRunner, PreflightError, empty_usage, quota_info
 from ..storage import StorageEngine
 
 
@@ -370,10 +370,15 @@ class ApiDispatcher:
                     enable_internet=enable_internet,
                     dataset_sources=dataset_sources,
                     auto_download=auto_download,
+                    strip_outputs=bool(body.get("strip_outputs", False)),
+                    force=bool(body.get("force", False)),
                 )
 
-                # Submit staging
-                job = self.runner.submit_job(options)
+                # Resolve the account ("auto" picks one), run preflight checks, stage.
+                try:
+                    job = self.runner.submit_job(options)
+                except PreflightError as e:
+                    return 409, {"error": str(e), "preflight": e.checks}
 
                 # Push directly
                 job = self.runner.push_job(job.id, accelerator=accelerator, timeout=max_runtime)

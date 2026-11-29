@@ -106,6 +106,19 @@ DEFAULT_POLL_INTERVAL = 10
 # rolling 7-day window. Saturday 00:00 UTC is the commonly reported reset; set
 # KAGGLE_FLEET_QUOTA_RESET (e.g. "fri 17:00") if Kaggle's quota page disagrees.
 KAGGLE_SESSION_LIMIT_SECONDS = 12 * 3600
+
+# Kaggle allows this many concurrent batch (accelerator) sessions per account;
+# a further push is rejected with "Maximum batch GPU session count of 2 reached".
+MAX_ACCELERATOR_SESSIONS = 2
+
+# Default weekly quota estimates (hours). An account's `quota_notes` such as
+# "40h weekly GPU" overrides the GPU figure.
+DEFAULT_GPU_QUOTA_HOURS = 30.0
+DEFAULT_TPU_QUOTA_HOURS = 20.0
+
+# Pre-push check: warn when a notebook carries this much embedded cell output.
+LARGE_OUTPUTS_BYTES = 1_000_000
+
 _WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 

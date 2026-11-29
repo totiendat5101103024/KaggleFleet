@@ -4,6 +4,7 @@ Headless Kaggle kernel runner, status monitor, and output downloader.
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -13,16 +14,57 @@ from typing import Any
 
 from . import config
 from .account_manager import AccountManager
-from .models import JobRecord, JobStatus, RunOptions, utc_now_iso
+from .models import Account, JobRecord, JobStatus, RunOptions, utc_now_iso
 from .notebook_manager import NotebookManager
 from .storage import StorageEngine
 
 _FINISHED = (JobStatus.COMPLETE, JobStatus.DOWNLOADED, JobStatus.ERROR, JobStatus.CANCELLED)
 _LOG_TIME = re.compile(r'"time"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
+_QUOTA_NOTE = re.compile(r"(\d+(?:\.\d+)?)\s*h", re.IGNORECASE)
+
+# Values of --account / "account_id" that ask KaggleFleet to pick the account.
+AUTO_ACCOUNT_VALUES = ("auto", "__auto__")
+# Preflight warns when fewer estimated quota hours than this are left.
+QUOTA_LOW_HOURS = 2.0
+
+
+class PreflightError(ValueError):
+    """A push was blocked by preflight checks. `checks` holds every result."""
+
+    def __init__(self, checks: list[dict[str, str]]) -> None:
+        self.checks = checks
+        errors = [c["message"] for c in checks if c["level"] == "error"]
+        super().__init__("Preflight failed: " + " ".join(errors) +
+                         " Pass --force (or \"force\": true) to push anyway.")
 
 
 def empty_usage() -> dict[str, Any]:
     return {"gpu_hours": 0.0, "tpu_hours": 0.0, "active_jobs": 0}
+
+
+def run_kind(options: RunOptions | None) -> str | None:
+    """'gpu', 'tpu' or None (CPU-only) for a run that has not been created yet."""
+    if options is None:
+        return "gpu"
+    acc = config.normalize_accelerator(options.accelerator).lower()
+    if acc.startswith("tpu"):
+        return "tpu"
+    if not options.enable_gpu or acc in ("", "none"):
+        return None
+    return "gpu"
+
+
+def quota_hours(account: Account, kind: str) -> float:
+    """Weekly quota estimate for `kind` ('gpu'/'tpu'); `quota_notes` like '40h' overrides GPU."""
+    if kind == "tpu":
+        return config.DEFAULT_TPU_QUOTA_HOURS
+    m = _QUOTA_NOTE.search(account.quota_notes or "")
+    return float(m.group(1)) if m else config.DEFAULT_GPU_QUOTA_HOURS
+
+
+def _source_text(cell: dict[str, Any]) -> str:
+    src = cell.get("source", "")
+    return "".join(src) if isinstance(src, list) else str(src or "")
 
 
 def accelerator_kind(job: JobRecord) -> str | None:
@@ -68,12 +110,153 @@ class KaggleRunner:
         notebook_manager: NotebookManager | None = None,
         storage: StorageEngine | None = None,
         outputs_dir: str | Path | None = None,
+        notifier: Any | None = None,
     ) -> None:
         self.storage = storage or StorageEngine()
         self.outputs_dir = Path(outputs_dir or config.DEFAULT_OUTPUTS_DIR).resolve()
         self.account_manager = account_manager or AccountManager(storage=self.storage)
         self.notebook_manager = notebook_manager or NotebookManager()
         self._lock = threading.RLock()
+        self.notifier = notifier
+
+    # -- smart account selection -----------------------------------------------
+
+    def resolve_account(self, account_id: str | None, options: RunOptions | None = None
+                        ) -> tuple[Account, bool]:
+        """
+        (account, auto_routed) for a run. ``account_id`` may be an id, a
+        username, ``"auto"`` (see `select_best_account`) or empty for the
+        active account. An id that matches nothing is an error, never a
+        silent fallback to another person's account.
+        """
+        if account_id and account_id.strip().lower() in AUTO_ACCOUNT_VALUES:
+            return self.select_best_account(options), True
+        if account_id:
+            account = self.account_manager.get_account(account_id)
+            if not account:
+                raise ValueError(f"Account '{account_id}' not found.")
+            return account, False
+        account = self.account_manager.get_active_account()
+        if not account:
+            raise ValueError("No Kaggle account found. Please add or activate an account first.")
+        return account, False
+
+    def select_best_account(self, options: RunOptions | str | None = None) -> Account:
+        """
+        Pick the account for a new run: `status == "valid"`, fewer than
+        `MAX_ACCELERATOR_SESSIONS` active jobs (for GPU/TPU runs), then the
+        most estimated quota hours left this week for that accelerator, then
+        the fewest active jobs, then the least recently used.
+
+        Raises ``ValueError`` if no account qualifies.
+        """
+        kind = run_kind(options) if not isinstance(options, str) else run_kind(
+            RunOptions(notebook="", accelerator=options))
+        valid = [a for a in self.account_manager.list_accounts() if a.status == "valid"]
+        if not valid:
+            raise ValueError("No valid accounts available for --account auto. "
+                             "Run `kfleet account test` or sign in again.")
+        usage = self.gpu_usage_by_account()
+        candidates = []
+        for a in valid:
+            u = usage.get(a.id, empty_usage())
+            if kind and u["active_jobs"] >= config.MAX_ACCELERATOR_SESSIONS:
+                continue
+            left = quota_hours(a, kind or "gpu") - u[f"{kind or 'gpu'}_hours"]
+            candidates.append((-left, u["active_jobs"], a.last_used_at or "", a))
+        if not candidates:
+            raise ValueError(
+                f"Every valid account already has {config.MAX_ACCELERATOR_SESSIONS} active "
+                "sessions. Wait for one to finish (refresh with `kfleet run status <job>`)."
+            )
+        candidates.sort(key=lambda t: t[:3])
+        return candidates[0][3]
+
+    # -- preflight checks ------------------------------------------------------
+
+    def preflight_check(
+        self,
+        options: RunOptions,
+        account: Account | None = None,
+        nb_data: dict[str, Any] | None = None,
+    ) -> list[dict[str, str]]:
+        """
+        Checks to run before spending a push. Returns a list of
+        ``{"level": "error" | "warning", "code": ..., "message": ...}``.
+        Errors block the push unless ``options.force``; warnings never do.
+        """
+        checks: list[dict[str, str]] = []
+
+        def add(level: str, code: str, message: str) -> None:
+            checks.append({"level": level, "code": code, "message": message})
+
+        if nb_data is None:
+            try:
+                _, nb_data = self.notebook_manager.inspect_notebook(options.notebook)
+            except (OSError, ValueError) as e:
+                add("error", "notebook_invalid", str(e))
+                nb_data = None
+        if nb_data is not None:
+            cells = nb_data.get("cells")
+            if not isinstance(cells, list):
+                add("error", "notebook_invalid", "Notebook JSON has no 'cells' list.")
+                cells = []
+            code = [c for c in cells if isinstance(c, dict) and c.get("cell_type") == "code"]
+            if not any(_source_text(c).strip() for c in code):
+                add("error", "no_code", "Notebook has no non-empty code cells; nothing would run.")
+            out_bytes = sum(len(json.dumps(c.get("outputs") or [])) for c in code)
+            if out_bytes >= config.LARGE_OUTPUTS_BYTES and not options.strip_outputs:
+                add("warning", "large_outputs",
+                    f"Notebook carries {out_bytes / 1e6:.1f} MB of saved cell outputs. "
+                    "Use --strip-outputs to upload a copy without them.")
+
+        kind = run_kind(options)
+        if account is not None:
+            if account.status == "invalid":
+                add("error", "account_invalid",
+                    f"Account '{account.username}' failed its last sign-in test.")
+            u = self.gpu_usage_by_account().get(account.id, empty_usage())
+            if kind and u["active_jobs"] >= config.MAX_ACCELERATOR_SESSIONS:
+                add("error", "account_busy",
+                    f"Account '{account.username}' already has {u['active_jobs']} active runs "
+                    f"(Kaggle allows {config.MAX_ACCELERATOR_SESSIONS}). Use --account auto, wait, "
+                    "or refresh stale jobs with `kfleet run status <job>`.")
+            if kind:
+                quota = quota_hours(account, kind)
+                used = u[f"{kind}_hours"]
+                label = kind.upper()
+                if used >= quota:
+                    add("error", "quota_exhausted",
+                        f"Account '{account.username}' has used ~{used:.1f} of {quota:.0f} {label} "
+                        "hours this week (estimate).")
+                elif quota - used < QUOTA_LOW_HOURS:
+                    add("warning", "quota_low",
+                        f"Account '{account.username}' has ~{quota - used:.1f} {label} hours left "
+                        "this week (estimate).")
+
+        if options.force:
+            for c in checks:
+                if c["level"] == "error" and c["code"] != "notebook_invalid":
+                    c["level"] = "warning"
+                    c["message"] += " (ignored: --force)"
+        return checks
+
+    def _notify(self, event_type: str, job: JobRecord, message: str) -> None:
+        """Fire a notification if a notifier is attached. Never raises."""
+        if not self.notifier:
+            return
+        try:
+            from .notifications import NotificationEvent
+            self.notifier.send(NotificationEvent(
+                event_type=event_type,
+                message=message,
+                job_id=job.id,
+                kernel_slug=job.kernel_slug,
+                username=job.username,
+                kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}" if job.kernel_id else None,
+            ))
+        except Exception:
+            pass  # notifications must never break the main workflow
 
     def list_jobs(self, account_id: str | None = None, limit: int = 50) -> list[JobRecord]:
         """List past and current jobs, newest first."""
@@ -219,20 +402,19 @@ class KaggleRunner:
             self.storage.save_jobs(doc)
 
     def submit_job(self, options: RunOptions) -> JobRecord:
-        """Prepare staging directory and register a new queued job."""
-        account = None
-        if options.account_id:
-            account = self.account_manager.get_account(options.account_id)
-        if not account:
-            account = self.account_manager.get_active_account()
+        """
+        Resolve the account, run preflight checks, prepare the staging
+        directory and register a new queued job.
 
-        if not account:
-            raise ValueError(
-                "No Kaggle account found. Please add or activate an account first."
-            )
+        Raises `PreflightError` when a check fails and `options.force` is off.
+        """
+        account, auto_routed = self.resolve_account(options.account_id, options)
 
         # Inspect notebook to obtain slug and title
-        nb_info, _ = self.notebook_manager.inspect_notebook(options.notebook)
+        nb_info, nb_data = self.notebook_manager.inspect_notebook(options.notebook)
+        checks = self.preflight_check(options, account, nb_data)
+        if any(c["level"] == "error" for c in checks):
+            raise PreflightError(checks)
         slug = options.slug or nb_info.slug
         title = options.title or nb_info.title
         kernel_id = f"{account.username}/{slug}"
@@ -268,6 +450,8 @@ class KaggleRunner:
             model_sources=options.model_sources,
             status=JobStatus.QUEUED,
             created_at=utc_now_iso(),
+            auto_routed=auto_routed,
+            preflight_warnings=[c["message"] for c in checks],
         )
 
         self.save_job(job)
@@ -324,6 +508,7 @@ class KaggleRunner:
                 job.exit_code = proc.returncode
                 job.error_message = stderr or stdout
                 job.last_log_snippet = stderr or stdout
+                self._notify("ERROR", job, f"Kaggle rejected the push: {job.error_message}")
 
         except Exception as e:
             job.status = JobStatus.ERROR
@@ -358,6 +543,7 @@ class KaggleRunner:
                 self.save_job(job)
                 return job
 
+            previous = job.status
             if "complete" in lower or "has completed" in lower:
                 job.status = JobStatus.COMPLETE
                 if not job.completed_at:
@@ -375,6 +561,17 @@ class KaggleRunner:
                 job.status = JobStatus.CANCELLED
                 if not job.completed_at:
                     job.completed_at = utc_now_iso()
+
+            # Notify on transitions only: `run status` may be polled many times,
+            # and a DOWNLOADED job that Kaggle reports "complete" is not news.
+            if job.status != previous and previous != JobStatus.DOWNLOADED:
+                if job.status == JobStatus.COMPLETE:
+                    self._notify("COMPLETE", job,
+                                 f"Kernel {job.kernel_id} finished successfully.")
+                elif job.status == JobStatus.ERROR:
+                    self._notify("ERROR", job, f"Kernel {job.kernel_id} failed: {output[:500]}")
+                elif job.status == JobStatus.CANCELLED:
+                    self._notify("CANCELLED", job, f"Kernel {job.kernel_id} was cancelled.")
 
             job.last_log_snippet = output
             if job.status in _FINISHED and job.runtime_seconds is None:
@@ -441,6 +638,7 @@ class KaggleRunner:
             job.output_dir = str(target_dir)
             job.status = JobStatus.DOWNLOADED
             self.save_job(job)
+            self._notify("DOWNLOADED", job, f"Outputs of {job.kernel_id} downloaded to {target_dir}.")
             return str(target_dir)
         else:
             err = proc.stderr or proc.stdout

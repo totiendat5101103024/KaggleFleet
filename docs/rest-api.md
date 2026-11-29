@@ -52,10 +52,12 @@ Account objects never include credentials: `credentials` is always `{}`.
 
 `POST /api/runs` body:
 
-```json
+```jsonc
 {
   "notebook": "02_train.ipynb",
-  "account_id": "bob",
+  "account_id": "bob",          // or "auto"
+  "strip_outputs": false,
+  "force": false,
   "accelerator": "NvidiaTeslaT4",
   "enable_gpu": true,
   "enable_internet": true,
@@ -69,3 +71,12 @@ Account objects never include credentials: `credentials` is always `{}`.
 
 It returns `201 {"success": true, "job": {...}}`. If Kaggle rejects the push, the job comes back with
 `"status": "ERROR"` and an `error_message`.
+
+`"account_id": "auto"` lets the server pick the account: valid, fewer than 2 active runs, and the most
+estimated quota left. The job then has `"auto_routed": true`.
+
+Preflight checks run before anything is pushed. If one fails, the response is
+`409 {"error": "...", "preflight": [{"level": "error", "code": "no_code", "message": "..."}]}` and no
+quota is used. The codes are `notebook_invalid`, `no_code`, `account_invalid`, `account_busy`,
+`quota_exhausted`, plus the warnings `quota_low` and `large_outputs`. Send `"force": true` to push anyway.
+Warnings and forced checks are returned in `job.preflight_warnings`.

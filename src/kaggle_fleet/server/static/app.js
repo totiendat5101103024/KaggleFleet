@@ -40,7 +40,12 @@ async function api(path, options = {}) {
   const res = await fetch(path, opts);
   let data = {};
   try { data = await res.json(); } catch (_) { /* empty body */ }
-  if (!res.ok) throw new Error(data.error || `${res.status} ${res.statusText}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `${res.status} ${res.statusText}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -468,8 +473,10 @@ function selectNotebook(name) {
   document.querySelectorAll(".nb").forEach((el) => el.classList.toggle("selected", el.dataset.nb === name));
 }
 
+// Preview of the server's `--account auto` choice (the server makes the real
+// pick): valid, a free session slot, most GPU hours left.
 function bestAccount() {
-  const usable = S.accounts.filter((a) => a.status !== "invalid");
+  const usable = S.accounts.filter((a) => a.status === "valid" && ((a.usage && a.usage.active_jobs) || 0) < 2);
   return usable.sort((a, b) => hoursLeft(b) - hoursLeft(a))[0] || null;
 }
 
@@ -479,7 +486,7 @@ function renderAccountSelect() {
   const best = bestAccount();
   sel.innerHTML =
     (S.accounts.length > 1 && best
-      ? `<option value="${AUTO_ACCOUNT}">Auto: most GPU hours left (@${esc(best.username)})</option>` : "") +
+      ? `<option value="${AUTO_ACCOUNT}">Auto-pick best account (now @${esc(best.username)})</option>` : "") +
     S.accounts.map((a) => {
       const bad = a.status === "invalid";
       return `<option value="${esc(a.id)}" ${bad ? "disabled" : ""}>@${esc(a.username)} · ${hoursLeft(a).toFixed(1)} h left${a.id === S.activeId ? " · active" : ""}${bad ? " · sign-in invalid" : ""}</option>`;
@@ -498,8 +505,9 @@ function resolveAccount() {
 
 function updateAccountHint() {
   const acc = resolveAccount();
+  const auto = $("f-account").value === AUTO_ACCOUNT;
   $("f-account-hint").textContent = acc
-    ? `Runs as @${acc.username}: ${hoursLeft(acc).toFixed(1)} of ${quotaHours(acc)} GPU hours left this week (estimate).`
+    ? `${auto ? "Picked at push time; currently" : "Runs as"} @${acc.username}: ${hoursLeft(acc).toFixed(1)} of ${quotaHours(acc)} GPU hours left this week (estimate).`
     : "Add an account first.";
 }
 
@@ -507,35 +515,48 @@ async function submitLaunch(ev) {
   ev.preventDefault();
   const notebook = $("f-notebook").value;
   if (!notebook) return toast("Choose a notebook first", "error");
+  const auto = $("f-account").value === AUTO_ACCOUNT;
   const acc = resolveAccount();
-  if (!acc) return toast("Choose an account", "error");
+  if (!acc) return toast(auto ? "No valid account has a free session slot" : "Choose an account", "error");
 
   const accel = $("f-accel").value;
   const maxRun = $("f-maxrun").value.trim();
+  const body = {
+    notebook,
+    account_id: auto ? "auto" : acc.id,
+    accelerator: accel,
+    enable_gpu: accel !== "None" && !accel.startsWith("Tpu"),
+    enable_internet: $("f-internet").checked,
+    auto_download: $("f-download").checked,
+    strip_outputs: $("f-strip").checked,
+    title: $("f-title").value.trim() || undefined,
+    slug: $("f-slug").value.trim() || undefined,
+    dataset_sources: $("f-datasets").value.trim(),
+    max_runtime_hours: maxRun || null,
+  };
   const btn = $("btn-launch");
   const old = btn.innerHTML;
   btn.disabled = true;
-  btn.innerHTML = `<span class="spinner"></span>Pushing to Kaggle as @${esc(acc.username)}…`;
+  btn.innerHTML = `<span class="spinner"></span>Pushing to Kaggle${auto ? "" : " as @" + esc(acc.username)}…`;
   try {
-    const d = await api("/api/runs", {
-      method: "POST",
-      body: {
-        notebook,
-        account_id: acc.id,
-        accelerator: accel,
-        enable_gpu: accel !== "None" && !accel.startsWith("Tpu"),
-        enable_internet: $("f-internet").checked,
-        auto_download: $("f-download").checked,
-        title: $("f-title").value.trim() || undefined,
-        slug: $("f-slug").value.trim() || undefined,
-        dataset_sources: $("f-datasets").value.trim(),
-        max_runtime_hours: maxRun || null,
-      },
-    });
+    let d;
+    try {
+      d = await api("/api/runs", { method: "POST", body });
+    } catch (e) {
+      // 409 = preflight checks blocked the push before any quota was spent.
+      if (e.status !== 409 || !e.data || !e.data.preflight) throw e;
+      const lines = e.data.preflight.map((c) => `• ${c.level}: ${c.message}`).join("\n");
+      if (!confirm(`Preflight checks found problems:\n\n${lines}\n\nPush anyway?`)) {
+        toast("Push cancelled; no Kaggle quota used", "info");
+        return;
+      }
+      d = await api("/api/runs", { method: "POST", body: { ...body, force: true } });
+    }
     if (d.job.status === "ERROR") {
       toast("Kaggle rejected the push: " + (d.job.error_message || "unknown error"), "error");
     } else {
-      toast(`Pushed ${d.job.kernel_id}`, "success");
+      toast(`Pushed ${d.job.kernel_id}${d.job.auto_routed ? " (auto-picked @" + d.job.username + ")" : ""}`, "success");
+      (d.job.preflight_warnings || []).forEach((w) => toast(w, "info"));
       switchTab("jobs");
     }
     loadJobs();

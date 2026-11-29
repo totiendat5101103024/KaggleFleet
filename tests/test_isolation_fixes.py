@@ -142,7 +142,7 @@ class TestRunLifecycle(_Base):
         nb_dir = self.tmp / "nbs"
         nb_dir.mkdir()
         (nb_dir / "demo.ipynb").write_text(json.dumps(
-            {"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}))
+            {"cells": [{"cell_type": "code", "source": ["print(1)"], "metadata": {}, "outputs": [], "execution_count": None}], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}))
         self.nb = NotebookManager(notebooks_dir=nb_dir, staging_dir=self.tmp / "staging")
         self.runner = KaggleRunner(account_manager=self.mgr, notebook_manager=self.nb,
                                    storage=self.storage)

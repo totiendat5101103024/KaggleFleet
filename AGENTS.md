@@ -23,6 +23,7 @@ To give an agent in *your* research repo this guidance, add a line like this to 
 4. **Never print, log or commit credentials.** `kfleet` itself never prints secrets. Do not read
    `~/.kaggle_fleet/accounts.json` or anything under `~/.kaggle_fleet/envs/`.
 5. Don't start `kfleet serve` unless asked, because it is a long-running process meant for humans.
+   Don't change notification settings (`kfleet notify ...`) unless asked.
 6. Each account belongs to a real person. Do not suggest creating extra Kaggle accounts to get more quota.
 
 ### Workflow
@@ -46,6 +47,9 @@ kfleet run download <job_id> --json   # returns output_dir and the list of files
 
 # On ERROR, read the logs to diagnose the problem before touching the notebook.
 kfleet run logs <job_id> --json
+
+# Quota and outcome summary for the team.
+kfleet report usage --json
 ```
 
 `<job_id>` can also be the kernel slug (for example `nb-02-train`). If you leave it out, the most
@@ -53,9 +57,10 @@ recent job is used.
 
 ### Choosing an account
 
-When the user doesn't name an account, pick one from `kfleet account list --json` with
-`status == "valid"`, the lowest `usage.gpu_hours`, and `usage.active_jobs < 2`. Kaggle allows only a
-couple of concurrent GPU sessions per account. Tell the user which account you chose.
+When the user doesn't name an account, pass `--account auto`. KaggleFleet then picks a `status == "valid"`
+account with `usage.active_jobs < 2` and the most estimated quota left. The result has
+`"auto_routed": true`, and `job.username` is the account it chose. Tell the user which account was used.
+Kaggle allows only a couple of concurrent GPU sessions per account.
 `usage` is an **estimate** from jobs launched through KaggleFleet, counted since the last weekly reset
 (`quota_window_start`; the next one is `quota_reset_at`). Kaggle's quota page is authoritative.
 GPU and TPU quotas are separate (`usage.gpu_hours`, `usage.tpu_hours`).
@@ -69,6 +74,11 @@ GPU and TPU quotas are separate (`usage.gpu_hours`, `usage.tpu_hours`).
 | `DOWNLOADED` | Outputs are on disk (`job.output_dir`) | Done |
 | `ERROR` | The push was rejected or the kernel failed. See `job.error_message`. | `run logs`, then fix and ask before pushing again |
 | `CANCELLED` | Stopped on kaggle.com | Ask the user |
+
+**Preflight.** `run push` checks the notebook and account before it pushes anything. If a check fails it
+exits 1 with `{"success": false, "error": "...", "preflight": [{"level", "code", "message"}]}` and no
+quota is used. Fix the cause. Use `--force` only when the user asks for it. Warnings that did not block
+the push are in `job.preflight_warnings`.
 
 A push can fail even when Kaggle accepted the request, for example with
 `Maximum batch GPU session count of 2 reached`. That is reported as `"success": false` with the reason.

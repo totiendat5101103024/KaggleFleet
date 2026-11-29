@@ -196,6 +196,10 @@ class NotebookManager:
         dest_notebook = staging_job_dir / source_path.name
         shutil.copy2(source_path, dest_notebook)
 
+        # Optionally strip cell outputs from the staged copy (never the source).
+        if getattr(options, "strip_outputs", False):
+            self._strip_outputs_in_place(dest_notebook)
+
         # Generate and save kernel-metadata.json
         metadata = self.generate_kernel_metadata(options, account, dest_notebook)
         meta_file = staging_job_dir / "kernel-metadata.json"
@@ -203,3 +207,32 @@ class NotebookManager:
             json.dump(metadata, f, indent=2)
 
         return staging_job_dir
+
+    # -- output stripping ------------------------------------------------------
+
+    @staticmethod
+    def strip_cell_outputs(nb_data: dict[str, Any]) -> dict[str, Any]:
+        """
+        Return a *copy* of the notebook dict with cell outputs cleared.
+
+        Removes ``outputs`` and resets ``execution_count`` to ``None``
+        for every code cell, reducing staged notebook size without
+        modifying the user's source file.
+        """
+        import copy
+
+        cleaned = copy.deepcopy(nb_data)
+        for cell in cleaned.get("cells", []):
+            if cell.get("cell_type") == "code":
+                cell["outputs"] = []
+                cell["execution_count"] = None
+        return cleaned
+
+    @staticmethod
+    def _strip_outputs_in_place(notebook_path: Path) -> None:
+        """Read, strip, and rewrite the staged notebook file."""
+        with open(notebook_path, encoding="utf-8") as f:
+            nb_data = json.load(f)
+        cleaned = NotebookManager.strip_cell_outputs(nb_data)
+        with open(notebook_path, "w", encoding="utf-8") as f:
+            json.dump(cleaned, f, indent=1)

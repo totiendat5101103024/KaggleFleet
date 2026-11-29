@@ -19,7 +19,7 @@ from . import __version__, config
 from .account_manager import AccountManager
 from .models import JobStatus, RunOptions
 from .notebook_manager import NotebookManager
-from .kaggle_runner import KaggleRunner, empty_usage, quota_info
+from .kaggle_runner import KaggleRunner, PreflightError, empty_usage, quota_info
 from .storage import StorageEngine
 
 
@@ -392,12 +392,49 @@ def cmd_run_push(args: argparse.Namespace, runner: KaggleRunner) -> int:
         auto_download=args.auto_download,
         watch=args.watch,
         timeout=args.timeout or 12 * 3600,
+        strip_outputs=args.strip_outputs,
+        force=args.force,
     )
+
+    notes: list[str] = []
+    if args.on_complete or args.on_error:
+        from .notifications import CommandHook, Notifier
+        if runner.notifier is None:
+            runner.notifier = Notifier(runner.storage.base_dir / "notifications.json")
+        if args.on_complete:
+            runner.notifier.hooks.append(CommandHook(args.on_complete, ["COMPLETE"]))
+        if args.on_error:
+            runner.notifier.hooks.append(CommandHook(args.on_error, ["ERROR", "CANCELLED"]))
+        if not args.watch:
+            notes.append("--on-complete/--on-error run only while this process watches the job; "
+                         "add --watch (they still run now if the push itself fails).")
 
     say = (lambda *a, **k: None) if args.json else print
     try:
         say(f"Preparing staging environment for '{args.notebook}'...")
-        job = runner.submit_job(options)
+        try:
+            job = runner.submit_job(options)
+        except PreflightError as e:
+            if args.json:
+                emit({"success": False, "error": str(e), "preflight": e.checks})
+                return 1
+            print(f"{Style.RED}[!] Preflight checks blocked the push (no Kaggle quota used):{Style.RESET}",
+                  file=sys.stderr)
+            for c in e.checks:
+                color = Style.RED if c["level"] == "error" else Style.YELLOW
+                print(f"  {color}{c['level']}:{Style.RESET} {c['message']}", file=sys.stderr)
+            print("Fix the problem, or pass --force to push anyway.", file=sys.stderr)
+            return 1
+
+        if job.auto_routed:
+            u = runner.gpu_usage_by_account().get(job.account_id, empty_usage())
+            say(f"{Style.CYAN}[*] --account auto picked @{job.username}{Style.RESET} "
+                f"({u['gpu_hours']:.1f} GPU h / {u['tpu_hours']:.1f} TPU h used this week, "
+                f"now {u['active_jobs']} active)")
+        for w in job.preflight_warnings:
+            say(f"{Style.YELLOW}[warn] {w}{Style.RESET}")
+        for n in notes:
+            say(f"{Style.YELLOW}[note] {n}{Style.RESET}")
         say(f"{Style.GREEN}[+] Job staged:{Style.RESET} {job.id} (Kernel: {job.kernel_id})")
 
         say(f"Pushing to Kaggle (Accelerator: {job.accelerator}, GPU: {job.enable_gpu})...")
@@ -407,7 +444,7 @@ def cmd_run_push(args: argparse.Namespace, runner: KaggleRunner) -> int:
         if job.status == JobStatus.ERROR:
             if args.json:
                 emit({"success": False, "error": f"Push failed: {job.error_message}",
-                      "job": job.to_dict()})
+                      "job": job.to_dict(), "notes": notes})
                 return 1
             print(f"{Style.RED}[!] Push failed:{Style.RESET}\n{job.error_message}", file=sys.stderr)
             return 1
@@ -416,7 +453,7 @@ def cmd_run_push(args: argparse.Namespace, runner: KaggleRunner) -> int:
             if args.watch:
                 job = runner.run_job_sync(job.id, watch=True, auto_download=args.auto_download,
                                           timeout=options.timeout, push=False)
-            emit({"success": job.status != JobStatus.ERROR, "job": job.to_dict()})
+            emit({"success": job.status != JobStatus.ERROR, "job": job.to_dict(), "notes": notes})
             return 0 if job.status != JobStatus.ERROR else 1
 
         print(f"{Style.GREEN}[+] Kernel pushed successfully! Status: {job.status}{Style.RESET}")
@@ -549,6 +586,104 @@ def cmd_run_list(args: argparse.Namespace, runner: KaggleRunner) -> int:
     print(f"\n{Style.BOLD}Recent KaggleFleet Jobs ({len(jobs)}):{Style.RESET}\n")
     print(format_table(headers, rows))
     print()
+    return 0
+
+
+# -------------------------------------------------------------------------
+# Notify Subcommands
+# -------------------------------------------------------------------------
+
+def cmd_notify(args: argparse.Namespace, storage: StorageEngine) -> int:
+    """Configure and test notification channels. Secrets are never printed."""
+    from .notifications import NOTIFICATION_EVENTS, Notifier
+
+    notifier = Notifier(storage.base_dir / "notifications.json")
+    notifier.load_env()
+    sub = args.subcommand or "status"
+    try:
+        if sub == "telegram":
+            token = (args.bot_token or os.environ.get("KAGGLE_FLEET_TELEGRAM_BOT_TOKEN", "")).strip()
+            if not token and sys.stdin.isatty() and not args.json:
+                import getpass
+                token = getpass.getpass("Telegram bot token (input hidden): ").strip()
+            chat = (args.chat_id or os.environ.get("KAGGLE_FLEET_TELEGRAM_CHAT_ID", "")).strip()
+            if not token or not chat:
+                return fail(args, "", "Need a bot token and --chat-id (the token can also come from "
+                                      "KAGGLE_FLEET_TELEGRAM_BOT_TOKEN or a hidden prompt).")
+            notifier.configure_telegram(token, chat)
+        elif sub == "webhook":
+            notifier.configure_webhook(args.url)
+        elif sub == "command":
+            notifier.configure_command(args.run)
+        elif sub == "events":
+            notifier.set_events([e for item in args.events for e in item.split(",")])
+        elif sub == "remove":
+            if not notifier.remove_channel(args.channel):
+                return fail(args, "", f"Channel '{args.channel}' is not configured in "
+                                      f"{notifier.config_path.name}.")
+        elif sub == "test":
+            results = notifier.test()
+            ok = all(r.get("ok") for r in results)
+            if args.json:
+                emit({"success": ok, "results": results})
+            else:
+                for r in results:
+                    mark = f"{Style.GREEN}ok{Style.RESET}" if r.get("ok") else f"{Style.RED}FAIL{Style.RESET}"
+                    print(f"  [{mark}] {r['channel']}" + (f": {r['error']}" if r.get("error") else ""))
+            return 0 if ok else 1
+    except ValueError as e:
+        return fail(args, "", e)
+
+    cfg = notifier.public_config()
+    if args.json:
+        return emit({"success": True, **cfg})
+    if sub != "status":
+        print(f"{Style.GREEN}[+] Notification settings saved{Style.RESET} ({cfg['config_file']}, mode 0600)")
+    if not cfg["channels"]:
+        print(f"{Style.YELLOW}No notification channels configured.{Style.RESET}")
+        print("Set one up with `kfleet notify telegram --chat-id ID`, `kfleet notify webhook URL` "
+              "or `kfleet notify command CMD`.")
+    for c in cfg["channels"]:
+        detail = {"telegram": f"chat {c.get('chat_id')} (token hidden, from {c.get('source')})",
+                  "webhook": c.get("url"), "command": c.get("run")}[c["type"]]
+        print(f"  {Style.BOLD}{c['type']:<9}{Style.RESET} {detail}")
+    print(f"  {Style.BOLD}events{Style.RESET}    {', '.join(cfg['events'])} "
+          f"{Style.DIM}(available: {', '.join(NOTIFICATION_EVENTS)}){Style.RESET}")
+    print(f"{Style.DIM}Notifications are sent by whichever kfleet process sees a job change: "
+          f"`run push --watch`, `run status` or `kfleet serve`.{Style.RESET}")
+    return 0
+
+
+# -------------------------------------------------------------------------
+# Report Subcommands
+# -------------------------------------------------------------------------
+
+def cmd_report_usage(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .reports import build_usage_report, render_report
+
+    try:
+        data = build_usage_report(runner, since=args.since)
+    except ValueError as e:
+        return fail(args, "", e)
+    fmt = args.format or ("json" if args.json else "md")
+    text = render_report(data, fmt)
+
+    if args.output:
+        out = Path(args.output).expanduser().resolve()
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+        except OSError as e:
+            return fail(args, "Could not write report", e)
+        if args.json:
+            return emit({"success": True, "output_file": str(out), "format": fmt, "report": data})
+        print(f"{Style.GREEN}[+] Usage report written to:{Style.RESET} {out}")
+        return 0
+
+    if args.json:
+        return emit({"success": True, "format": fmt, "report": data,
+                     **({"rendered": text} if fmt != "json" else {})})
+    print(text, end="" if text.endswith("\n") else "\n")
     return 0
 
 
@@ -741,7 +876,10 @@ def _build_subcommands(subparsers: Any) -> None:
     # run push
     p_run_push = _add(run_sub, "push", help="Push notebook to Kaggle for execution")
     p_run_push.add_argument("notebook", help="Notebook filename or path")
-    p_run_push.add_argument("--account", "-a", help="Account ID or Username (defaults to active)")
+    p_run_push.add_argument(
+        "--account", "-a",
+        help="Account ID or username, or 'auto' to pick the valid account with the most "
+             "quota left and a free session slot (defaults to the active account)")
     p_run_push.add_argument("--title", "-t", help="Kernel title on Kaggle")
     p_run_push.add_argument("--slug", "-s", help="Kernel slug")
     p_run_push.add_argument(
@@ -770,6 +908,15 @@ def _build_subcommands(subparsers: Any) -> None:
     p_run_push.add_argument("--auto-download", action="store_true", default=True, help="Auto download outputs")
     p_run_push.add_argument("--no-download", dest="auto_download", action="store_false",
                             help="Do not download outputs after --watch completes")
+    p_run_push.add_argument("--strip-outputs", action="store_true",
+                            help="Upload a copy without saved cell outputs (your file is not changed)")
+    p_run_push.add_argument("--force", action="store_true",
+                            help="Push even if preflight checks fail (busy account, quota, empty notebook)")
+    p_run_push.add_argument("--on-complete", metavar="CMD",
+                            help="Shell command to run when the job completes (with --watch). "
+                                 "Event JSON on stdin, KFLEET_* environment variables")
+    p_run_push.add_argument("--on-error", metavar="CMD",
+                            help="Shell command to run if the job fails or is cancelled")
 
     # run status
     p_run_st = _add(run_sub, "status", help="Check status of a job")
@@ -802,6 +949,37 @@ def _build_subcommands(subparsers: Any) -> None:
     # 5. doctor
     _add(subparsers, "doctor", help="Check Kaggle CLI, state dir, accounts and notebooks")
 
+    # 6. notify
+    p_ntf = _add(subparsers, "notify", help="Notifications: Telegram, webhooks, shell commands")
+    ntf_sub = p_ntf.add_subparsers(dest="subcommand", help="Notify action")
+    _add(ntf_sub, "status", help="Show notification settings (secrets hidden)")
+    p_ntf_tg = _add(ntf_sub, "telegram", help="Send notifications to a Telegram chat")
+    p_ntf_tg.add_argument("--chat-id", help="Chat id (or $KAGGLE_FLEET_TELEGRAM_CHAT_ID)")
+    p_ntf_tg.add_argument("--bot-token", help="Bot token; prefer $KAGGLE_FLEET_TELEGRAM_BOT_TOKEN or "
+                                              "the hidden prompt so it stays out of shell history")
+    p_ntf_wh = _add(ntf_sub, "webhook", help="POST events as JSON (works with Slack and Discord)")
+    p_ntf_wh.add_argument("url", help="Webhook URL")
+    p_ntf_cmd = _add(ntf_sub, "command", help="Run a local shell command for each event")
+    p_ntf_cmd.add_argument("run", metavar="CMD",
+                           help="Command; gets event JSON on stdin and KFLEET_* environment variables")
+    p_ntf_ev = _add(ntf_sub, "events", help="Choose which events notify")
+    p_ntf_ev.add_argument("events", nargs="+", metavar="EVENT",
+                          help="COMPLETE DOWNLOADED ERROR CANCELLED QUEUE_EMPTY TOKEN_INVALID")
+    p_ntf_rm = _add(ntf_sub, "remove", help="Remove a channel")
+    p_ntf_rm.add_argument("channel", choices=["telegram", "webhook", "command"])
+    _add(ntf_sub, "test", help="Send a test notification to every channel")
+
+    # 7. report
+    p_rep = _add(subparsers, "report", help="Usage and quota reports")
+    rep_sub = p_rep.add_subparsers(dest="subcommand", help="Report type")
+    p_rep_use = _add(rep_sub, "usage", help="Per-account quota use and job outcomes")
+    p_rep_use.add_argument("--since", default="week",
+                           help="Period for job counts: 'week' (current quota week, default), "
+                                "'all', '7d', or an ISO date")
+    p_rep_use.add_argument("--format", "-f", choices=["md", "html", "csv", "json"],
+                           help="Output format (default: md, or json with --json)")
+    p_rep_use.add_argument("--output", "-o", metavar="FILE", help="Write the report to FILE")
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
@@ -818,8 +996,10 @@ def main(argv: list[str] | None = None) -> int:
     storage = StorageEngine()
     acc_mgr = AccountManager(storage=storage)
     nb_mgr = NotebookManager(notebooks_dir=Path(args.notebooks_dir) if args.notebooks_dir else None)
+    from .notifications import get_notifier
     runner = KaggleRunner(account_manager=acc_mgr, notebook_manager=nb_mgr, storage=storage,
-                          outputs_dir=args.outputs_dir)
+                          outputs_dir=args.outputs_dir,
+                          notifier=get_notifier(storage.base_dir / "notifications.json"))
 
     if args.command == "account":
         if not args.subcommand or args.subcommand == "list":
@@ -871,5 +1051,16 @@ def main(argv: list[str] | None = None) -> int:
 
     elif args.command == "doctor":
         return cmd_doctor(args, acc_mgr, nb_mgr, runner)
+
+    elif args.command == "notify":
+        return cmd_notify(args, storage)
+
+    elif args.command == "report":
+        if not args.subcommand or args.subcommand == "usage":
+            if not args.subcommand:   # `kfleet report` alone: usage report with defaults
+                args.since, args.format, args.output = "week", None, None
+            return cmd_report_usage(args, runner)
+        print(f"Unknown report subcommand: {args.subcommand}", file=sys.stderr)
+        return 1
 
     return 0

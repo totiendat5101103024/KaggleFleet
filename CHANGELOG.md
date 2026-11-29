@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `--account auto` for `run push` (and `"account_id": "auto"` in `POST /api/runs`, the web panel's
+  "Auto-pick best account" option) picks a valid account with a free session slot and the most estimated
+  quota left. Jobs record `auto_routed`.
+- Preflight checks before every push: a notebook with no code, an account whose sign-in failed, an
+  account with 2 active runs, or an exhausted weekly quota blocks the push before Kaggle is contacted.
+  Low quota and large saved outputs produce warnings. `--force` (`"force": true`) pushes anyway. The API
+  returns `409` with the `preflight` results.
+- `--strip-outputs` (and a web panel switch) uploads a copy of the notebook without saved cell outputs.
+- Notifications through Telegram, webhooks (Slack, Discord) and local shell commands: `kfleet notify`,
+  per-run `--on-complete` / `--on-error`, and credential masking in message text.
+- `kfleet report usage` writes per-account quota and job reports as Markdown, HTML, CSV or JSON.
+
+### Changed
+- `run push --account <name>` with an unknown account is now an error instead of silently using the
+  active account.
+
 ## [0.1.2] - 2026-11-22
 
 ### Changed

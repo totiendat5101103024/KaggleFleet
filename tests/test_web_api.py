@@ -23,7 +23,7 @@ class TestWebApi(unittest.TestCase):
         nb_dir = self.tmp / "nbs"
         nb_dir.mkdir()
         (nb_dir / "demo.ipynb").write_text(json.dumps(
-            {"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}))
+            {"cells": [{"cell_type": "code", "source": ["print(1)"], "metadata": {}, "outputs": [], "execution_count": None}], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}))
         self.storage = StorageEngine(base_dir=self.tmp / "hub")
         self.mgr = AccountManager(storage=self.storage)
         self.runner = KaggleRunner(

@@ -185,7 +185,7 @@ kfleet run push 02_train.ipynb \
 
 | Option | Meaning |
 |---|---|
-| `--account`, `-a` | Account id or username. Defaults to the active account. |
+| `--account`, `-a` | Account id or username, or `auto` to pick the valid account with a free session slot and the most estimated quota left. Defaults to the active account. |
 | `--accelerator` | `NvidiaTeslaT4` (default), `NvidiaTeslaP100`, `TpuV5E8` or `None` |
 | `--no-gpu` | Run on CPU |
 | `--no-internet` | Disable internet access inside the kernel |
@@ -194,6 +194,9 @@ kfleet run push 02_train.ipynb \
 | `--max-runtime SECONDS` | Ask Kaggle to stop the kernel after this long. The default is Kaggle's own session limit. |
 | `--watch`, `-w` | Wait for completion, then download outputs (turn this off with `--no-download`) |
 | `--timeout SECONDS` | How long `--watch` waits. The kernel itself is not affected. |
+| `--strip-outputs` | Upload a copy of the notebook without saved cell outputs. Your file is not changed. |
+| `--force` | Push even when preflight checks fail (see below) |
+| `--on-complete CMD`, `--on-error CMD` | Shell command to run when the watched job completes, or fails or is cancelled. Gets the event as JSON on stdin and `KFLEET_*` environment variables. |
 
 **Kernel naming.** The kernel title comes from the notebook's first `# heading`. The slug comes from the
 file name: `02_train.ipynb` becomes `<username>/nb-02-train`. File names that start with a digit get
@@ -202,6 +205,48 @@ Kernels are always created as **private**.
 
 **Re-running a notebook** pushes a new version of the same kernel. Every push starts a new run on
 Kaggle and uses GPU quota.
+
+**Preflight checks.** Before pushing, KaggleFleet checks for problems that would waste a push and stops
+without contacting Kaggle if it finds one. It blocks the push when the notebook has no non-empty code
+cells, the account's last sign-in test failed, the account already has 2 active GPU/TPU runs, or its
+estimated weekly quota is used up. It also warns when fewer than 2 quota hours are left or the notebook
+carries more than 1 MB of saved outputs. `--force` pushes anyway. Usage is estimated from KaggleFleet's
+own job history, so if a run that already finished still shows as active, refresh it with
+`kfleet run status <job>`.
+
+## Notifications
+
+KaggleFleet can tell you when a run finishes or fails, through Telegram, a webhook (Slack, Discord or
+anything that accepts JSON) or a local shell command:
+
+```bash
+kfleet notify telegram --chat-id 123456789     # asks for the bot token without echoing it
+kfleet notify webhook https://hooks.slack.com/services/...
+kfleet notify command 'notify-send "KaggleFleet" "$KFLEET_MESSAGE"'
+kfleet notify events COMPLETE ERROR CANCELLED DOWNLOADED
+kfleet notify test
+kfleet notify status                            # secrets are never shown
+```
+
+Settings are stored in `~/.kaggle_fleet/notifications.json` (mode `0600`). For Telegram you can instead
+set `KAGGLE_FLEET_TELEGRAM_BOT_TOKEN` and `KAGGLE_FLEET_TELEGRAM_CHAT_ID`. Credentials that appear in
+error text are masked before a message is sent.
+
+There is no background daemon yet, so notifications are sent only by a `kfleet` process that notices
+the change: `run push --watch`, `run status`, or a running `kfleet serve`.
+
+## Usage reports
+
+```bash
+kfleet report usage                            # Markdown, current quota week
+kfleet report usage --since 30d -f html -o usage.html
+kfleet report usage --since all -f csv -o usage.csv
+```
+
+For each account the report shows GPU and TPU hours used and GPU hours left this quota week, active runs,
+jobs by outcome, average run time, average queue wait and overhead, and the size of downloaded outputs.
+`--since` (`week`, `all`, `7d` or an ISO date) sets the period for the job counts. Quota hours always
+cover the current quota week.
 
 ## Web panel
 
@@ -261,6 +306,7 @@ Copy it, or link to it, from your research repo's own `AGENTS.md` / `CLAUDE.md`.
 | `KAGGLE_FLEET_OUTPUTS_DIR` | `./outputs` | Where kernel outputs are downloaded |
 | `KAGGLE_FLEET_KAGGLE_BIN` | auto-detected | Path to the `kaggle` executable |
 | `KAGGLE_FLEET_SLUG_PREFIX` | `nb` | Prefix for slugs derived from file names that start with a digit |
+| `KAGGLE_FLEET_TELEGRAM_BOT_TOKEN`, `KAGGLE_FLEET_TELEGRAM_CHAT_ID` | unset | Telegram notifications without a config file |
 | `KAGGLE_FLEET_QUOTA_RESET` | `sat 00:00` | Weekly quota reset as `<weekday> HH:MM` in UTC; change it if Kaggle's quota page shows a different reset |
 
 `--notebooks-dir` and `--outputs-dir` override the matching variables for a single command.
@@ -293,6 +339,8 @@ notebook  list | inspect <notebook>
 run       push <notebook> | list | status [job] | logs [job] | download [job]
 serve     [--host] [--port] [--open] [--allow-host HOST]
 doctor
+notify    status | telegram | webhook <url> | command <cmd> | events <EVENT...> | remove <channel> | test
+report    usage [--since] [--format md|html|csv|json] [-o FILE]
 ```
 
 Run `kfleet <command> <subcommand> --help` for every option.
