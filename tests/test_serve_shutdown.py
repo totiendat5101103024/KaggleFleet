@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -25,20 +25,26 @@ class TestServeShutdown(unittest.TestCase):
                    KAGGLE_FLEET_KAGGLE_BIN="/bin/false", PYTHONUNBUFFERED="1")
         src = str(Path(__file__).resolve().parents[1] / "src")
         env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
         proc = subprocess.Popen(
-            [sys.executable, "-m", "kaggle_fleet", "serve", "--port", "0",
+            [sys.executable, "-m", "kaggle_fleet", "serve", "--port", str(port),
              "--notebooks-dir", str(self.tmp), "--outputs-dir", str(self.tmp / "out"), *extra],
             env=env, cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         deadline = time.monotonic() + 15
-        seen = ""
         while time.monotonic() < deadline:
-            line = proc.stdout.readline()
-            seen += line
-            if re.search(r"running at: http://\S+:\d+", line):
-                return proc
             if proc.poll() is not None:
-                break
+                seen, _ = proc.communicate()
+                self.fail(f"server exited before it started:\n{seen}")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                    return proc
+            except OSError:
+                time.sleep(0.05)
+        proc.terminate()
+        seen, _ = proc.communicate(timeout=3)
         self.fail(f"server did not start:\n{seen}")
 
     def _assert_exits(self, sig, *extra):

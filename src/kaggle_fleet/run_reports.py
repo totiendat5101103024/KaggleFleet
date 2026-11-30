@@ -596,7 +596,7 @@ def _run_md(data: dict[str, Any], link_base: Path | None) -> str:
         root = Path(data["output_dir"]) if data["output_dir"] else None
         for img in data["images"]:
             target = root / img["file"] if root else Path(img["file"])
-            link = os.path.relpath(target, link_base) if link_base else str(target)
+            link = os.path.relpath(target, Path(link_base).resolve()) if link_base else str(target)
             out += [f"![{img['file']}]({Path(link).as_posix().replace(' ', '%20')})", ""]
     if data["output_dir"]:
         out += ["", "## Files", "",

@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
 ### Added
 - `kfleet report run [job]`: a summary of one run from its downloaded outputs (parameters, metrics from
   `metrics.json`-style files, CSV summaries, plots, file list, last log progress and log tail) as
