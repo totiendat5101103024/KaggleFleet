@@ -5,6 +5,8 @@ Notebook discovery, inspection, slug generation, and kernel metadata builder.
 from __future__ import annotations
 
 import json
+import keyword
+import math
 import re
 import shutil
 from pathlib import Path
@@ -12,6 +14,95 @@ from typing import Any
 
 from . import config
 from .models import Account, NotebookInfo, RunOptions
+
+
+INJECTED_TAG = "injected-parameters"
+PARAMETERS_TAG = "parameters"
+
+
+def parse_param_value(raw: str) -> Any:
+    """`--param` value: JSON when it parses (numbers, true/false/null, lists), else the plain string."""
+    text = raw.strip()
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return raw
+    if isinstance(value, float) and not math.isfinite(value):
+        return raw
+    return value
+
+
+def parse_param(item: str) -> tuple[str, Any]:
+    """'KEY=VALUE' -> (key, value). Raises ValueError."""
+    key, sep, raw = item.partition("=")
+    key = key.strip()
+    if not sep:
+        raise ValueError(f"--param '{item}' must look like KEY=VALUE.")
+    validate_param_name(key)
+    return key, parse_param_value(raw)
+
+
+def validate_param_name(key: str) -> None:
+    if not key.isidentifier() or keyword.iskeyword(key) or key.startswith("__"):
+        raise ValueError(f"Parameter name '{key}' is not a valid Python variable name.")
+
+
+def validate_params(params: Any) -> dict[str, Any]:
+    """Check a params mapping: identifier keys, JSON-serializable finite values."""
+    if params is None:
+        return {}
+    if not isinstance(params, dict):
+        raise ValueError("'params' must be an object of NAME: value pairs.")
+    for key, value in params.items():
+        validate_param_name(str(key))
+        try:
+            json.dumps(value, allow_nan=False)
+        except (TypeError, ValueError):
+            raise ValueError(f"Parameter '{key}' must be a JSON value (number, string, bool, "
+                             "null, list or object).") from None
+    return {str(k): v for k, v in params.items()}
+
+
+def _py_literal(value: Any) -> str:
+    """Python source for a JSON value (json's true/false/null become True/False/None)."""
+    return repr(value)
+
+
+def inject_parameters(nb_data: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    """
+    Return a copy of the notebook with a code cell that assigns each
+    parameter as a variable (plus a `FLEET_PARAMS` dict). Like papermill, the
+    cell goes right after the cell tagged `parameters` so it overrides the
+    defaults there; without such a cell it goes first.
+    """
+    import copy
+
+    params = validate_params(params)
+    out = copy.deepcopy(nb_data)
+    cells = out.setdefault("cells", [])
+    cells[:] = [c for c in cells
+                if INJECTED_TAG not in ((c.get("metadata") or {}).get("tags") or [])]
+    lines = ["# Parameters injected by KaggleFleet\n"]
+    lines += [f"{k} = {_py_literal(v)}\n" for k, v in params.items()]
+    lines.append(f"FLEET_PARAMS = {_py_literal(params)}\n")
+    lines[-1] = lines[-1].rstrip("\n")
+    cell: dict[str, Any] = {
+        "cell_type": "code",
+        "execution_count": None,
+        "metadata": {"tags": [INJECTED_TAG]},
+        "outputs": [],
+        "source": lines,
+    }
+    if any("id" in c for c in cells) or (out.get("nbformat", 4) >= 4
+                                        and out.get("nbformat_minor", 0) >= 5):
+        cell["id"] = "kfleet-injected-parameters"
+    at = 0
+    for idx, c in enumerate(cells):
+        if PARAMETERS_TAG in ((c.get("metadata") or {}).get("tags") or []):
+            at = idx + 1
+            break
+    cells.insert(at, cell)
+    return out
 
 
 class NotebookManager:
@@ -199,6 +290,13 @@ class NotebookManager:
         # Optionally strip cell outputs from the staged copy (never the source).
         if getattr(options, "strip_outputs", False):
             self._strip_outputs_in_place(dest_notebook)
+
+        # `--param` values become a code cell in the staged copy.
+        if getattr(options, "params", None):
+            with open(dest_notebook, encoding="utf-8") as f:
+                nb_data = json.load(f)
+            with open(dest_notebook, "w", encoding="utf-8") as f:
+                json.dump(inject_parameters(nb_data, options.params), f, indent=1)
 
         # Generate and save kernel-metadata.json
         metadata = self.generate_kernel_metadata(options, account, dest_notebook)

@@ -20,13 +20,18 @@ To give an agent in *your* research repo this guidance, add a line like this to 
    co-author. Push only when the user asked for a run. Never push again just to "retry" a status check,
    and never push in a loop. `queue add` is the same: each item becomes a push once a worker runs, so
    queue only what the user asked for, and don't re-queue a `FAILED` item without asking.
+   `run sweep` (one push per grid combination), `pipeline run` (one per stage) and `--max-chains N`
+   (up to N pushes) multiply this. Run `--dry-run` / `pipeline validate` first and tell the user how many
+   runs it will start.
 3. **Never add, remove or switch accounts unless the user asks.** Account sign-in needs a human in a browser.
 4. **Never print, log or commit credentials.** `kfleet` itself never prints secrets. Do not read
    `~/.kaggle_fleet/accounts.json` or anything under `~/.kaggle_fleet/envs/`.
-5. Don't start `kfleet serve` or `kfleet worker` unless asked, because they are long-running processes
+5. `dataset sync`, `run push --local-data` and `queue add --bridge` upload files to a co-author's Kaggle
+   account (as private datasets). Do this only for data the user asked you to upload.
+6. Don't start `kfleet serve` or `kfleet worker` unless asked, because they are long-running processes
    meant for humans. Check for one with `kfleet worker status --json`. Don't change notification settings
    (`kfleet notify ...`) unless asked.
-6. Each account belongs to a real person. Do not suggest creating extra Kaggle accounts to get more quota.
+7. Each account belongs to a real person. Do not suggest creating extra Kaggle accounts to get more quota.
 
 ### Workflow
 
@@ -94,8 +99,40 @@ user the item won't start until they start one.
 | `DISPATCHING` | Being pushed right now |
 | `DISPATCHED` | Pushed. Follow `job_id` with `run status`. |
 | `FAILED` | Could not be pushed (`last_error`). Ask the user before queueing it again. |
-| `SKIPPED` | A dependency failed and `on_failure` was `stop` |
+| `SKIPPED` | A dependency failed and `on_failure` was `stop`, or (`chain_stopped: true`) an earlier chunk wrote the stop file |
 | `CANCELLED` | Cancelled before it was pushed |
+
+### Parameters, sweeps, long runs and pipelines
+
+```bash
+# Set notebook variables in the uploaded copy (JSON values; strings otherwise).
+kfleet run push train.ipynb --param lr=3e-4 --param model=resnet50 --json
+
+# One queued run per combination. Check the count with --dry-run first.
+kfleet run sweep train.ipynb --grid lr=1e-4,3e-4 --grid seed=1,2 --account auto --dry-run --json
+kfleet run sweep train.ipynb --grid lr=1e-4,3e-4 --grid seed=1,2 --account auto --json   # sweep_id, runs
+
+# Longer than 12 h: up to 3 chunks on one account, each resuming from the previous chunk's output.
+kfleet queue add train.ipynb --max-chains 3 --max-runtime 39600 --stop-file DONE --json
+
+# Multi-stage pipeline from fleet.json (see examples/fleet.json).
+kfleet pipeline validate fleet.json --json
+kfleet pipeline run fleet.json --json          # pipeline.id (pl_...)
+kfleet pipeline status [<id or name>] --json   # state RUNNING|COMPLETE|FAILED, stages_detail[]
+kfleet pipeline cancel <id> --json             # cancels stages that have not started
+
+# Upload a local folder as a private dataset and attach it to the run.
+kfleet run push train.ipynb --local-data ./data --json
+```
+
+- `--param` names must be Python identifiers. The values are assigned in a cell placed right after the
+  notebook's cell tagged `parameters` (or at the top), and also collected in `FLEET_PARAMS`.
+- Chained runs get `FLEET_CHAIN_INDEX`, `FLEET_MAX_CHAINS` and `FLEET_RESUME_DIR` (the previous chunk's
+  `/kaggle/working`, mounted read-only, or `None` for chunk 1). The notebook should save checkpoints to
+  `/kaggle/working`, stop itself before `--max-runtime`, and write the `--stop-file` when training is
+  done. A chunk that ends in `ERROR` stops the chain. Queue items show `chain_index` / `max_chains`.
+- `--after` on a chained run waits for its last chunk. With `--attach-outputs` the dependent run uses the
+  dependency's account; `--bridge` lets it run elsewhere by copying the outputs into a private dataset.
 
 ### Job status values
 
@@ -172,4 +209,9 @@ Use a different account or wait. Don't loop.
   - `scheduler.py` dispatch: never push a queue item twice (claim before push; an unknown push outcome is
     `FAILED`, never retried) and never exceed `MAX_ACCELERATOR_SESSIONS` per account
   - `worker.py`: one worker per state dir (`worker.lock`); state files stay `0600`
+  - `scheduler.py` chaining and bridge: a chunk's successor is queued (idempotently) only after the chunk
+    was pushed, and a bridge upload happens after the claim and before the push, so a failed upload
+    retries with nothing pushed
+  - `datasets.py`: never write into the user's folder (stage `dataset-metadata.json` plus symlinks),
+    upload only as the dataset owner's account, and create datasets private
 - Every new CLI command needs a `--json` output path that goes through `emit()` / `fail()` in `cli.py`.

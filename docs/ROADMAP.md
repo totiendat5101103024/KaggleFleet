@@ -109,6 +109,9 @@ These two items turn KaggleFleet from a single-run launcher into an unattended e
 
 ## Phase 3: Multi-Run & Multi-Account Scaling
 
+> **Status: implemented** (see `CHANGELOG.md`, *Unreleased*). Chaining, sweeps and the output bridge
+> are queue features, so they need a running `kfleet worker` or `kfleet serve`.
+
 ### 7. Auto-Resume Chaining for >12h Training Runs (`--max-chains`)
 - **Feasibility:** High (small–medium effort).
 - **Why here:** A specialized scheduler rule for Kaggle's 12-hour session limit (`config.KAGGLE_SESSION_LIMIT_SECONDS`).

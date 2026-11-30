@@ -7,6 +7,23 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `--param KEY=VALUE` on `run push` and `queue add` (`"params"` in the API) sets notebook variables in the
+  uploaded copy. A code cell goes after the cell tagged `parameters` (or first), and jobs record `params`.
+- `kfleet run sweep <nb> --grid lr=1e-4,3e-4 --grid seed=1,2` queues one run per combination, each with
+  its own kernel slug, as one sweep group. `--max-runs` (default 16) guards against huge grids and
+  `--dry-run` shows the plan. `POST /api/sweeps`, `GET /api/sweeps/:id`.
+- `--max-chains N` (and `--stop-file NAME`) for runs longer than Kaggle's 12-hour limit. Each finished
+  chunk queues the next one on the same account and slug, with the previous chunk's output attached under
+  `/kaggle/input/<slug>/`. The notebook gets `FLEET_CHAIN_INDEX`, `FLEET_MAX_CHAINS` and
+  `FLEET_RESUME_DIR`. A dependency on a chained run waits for its last chunk.
+- `kfleet dataset sync <dir>` and `kfleet dataset status` create or version private Kaggle datasets
+  without changing the folder. `run push --local-data DIR` uploads a folder and attaches it.
+- `queue add --bridge` (`"bridge_outputs": true`): outputs of dependencies that ran on another account
+  are downloaded and uploaded as a private dataset of the account that runs the item.
+- Declarative pipelines: `kfleet pipeline validate|run|status|list|cancel` for `fleet.json` (or
+  `fleet.toml` on Python 3.11+). Stages get dependencies, outputs, chaining and parameters wired
+  automatically, and the worker sends a `PIPELINE_DONE` notification. `GET/POST /api/pipelines`,
+  `GET/DELETE /api/pipelines/:id`. See `examples/fleet.json`.
 - `kfleet worker`: a background loop that polls every queued or running job (including ones pushed by
   earlier processes), downloads outputs of finished runs, sends notifications and pushes queued runs.
   One worker per state directory (`worker.lock`), with a heartbeat in `worker.json`. `--once` runs a
@@ -20,6 +37,8 @@ All notable changes to this project are documented here. The format follows
 - Jobs record `auto_download`, `download_dir` and `queue_item_id`.
 
 ### Changed
+- `queue clear` keeps finished items that pending items still depend on.
+- `PIPELINE_DONE` is a new notification event, enabled by default.
 - `run push` without `--watch` now records whether outputs should be downloaded (`--no-download` to opt
   out), so a running worker downloads them when the run completes.
 - `POST /api/runs` no longer starts a per-job watcher thread when a worker is running.

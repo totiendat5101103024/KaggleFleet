@@ -372,8 +372,18 @@ def cmd_notebook_inspect(args: argparse.Namespace, nb_mgr: NotebookManager) -> i
 # Run Subcommands
 # -------------------------------------------------------------------------
 
+def _params(args: argparse.Namespace) -> dict[str, Any]:
+    from .notebook_manager import parse_param
+
+    params: dict[str, Any] = {}
+    for item in getattr(args, "param", None) or []:
+        key, value = parse_param(item)
+        params[key] = value
+    return params
+
+
 def _run_options(args: argparse.Namespace) -> RunOptions:
-    """RunOptions from the flags shared by `run push` and `queue add`."""
+    """RunOptions from the flags shared by `run push` and `queue add`. Raises ValueError."""
     return RunOptions(
         notebook=args.notebook,
         account_id=args.account,
@@ -391,7 +401,21 @@ def _run_options(args: argparse.Namespace) -> RunOptions:
         timeout=getattr(args, "timeout", None) or 12 * 3600,
         strip_outputs=args.strip_outputs,
         force=args.force,
+        params=_params(args),
     )
+
+
+def _check_chain_flags(args: argparse.Namespace) -> None:
+    from .scheduler import MAX_CHAINS, validate_stop_file
+
+    chains = getattr(args, "max_chains", 1) or 1
+    if not 1 <= chains <= MAX_CHAINS:
+        raise ValueError(f"--max-chains must be between 1 and {MAX_CHAINS}.")
+    stop = validate_stop_file(getattr(args, "stop_file", None))
+    if stop and chains < 2:
+        raise ValueError("--stop-file only applies to chained runs (--max-chains 2 or more).")
+    if stop and not args.auto_download:
+        raise ValueError("--stop-file needs outputs downloaded (drop --no-download).")
 
 
 def _print_preflight(e: PreflightError) -> None:
@@ -400,8 +424,41 @@ def _print_preflight(e: PreflightError) -> None:
         print(f"  {color}{c['level']}:{Style.RESET} {c['message']}", file=sys.stderr)
 
 
+def _sync_local_data(args: argparse.Namespace, runner: KaggleRunner, options: RunOptions,
+                     say: Any) -> tuple[bool, list[dict[str, Any]]]:
+    """
+    Upload each --local-data folder as a private dataset of the run's account
+    and attach it. Runs preflight first so nothing is uploaded for a push
+    that would be blocked. Returns (auto_routed, sync results).
+    """
+    from .datasets import DatasetManager, slug_for_dir
+
+    account, auto = runner.resolve_account(options.account_id, options)
+    checks = runner.preflight_check(options, account)
+    if any(c["level"] == "error" for c in checks):
+        raise PreflightError(checks)
+    options.account_id = account.id
+    datasets = DatasetManager(runner)
+    results = []
+    for folder in args.local_data:
+        ref = f"{account.username}/{slug_for_dir(folder)}"
+        say(f"Uploading {folder} as private dataset {ref} (waits until Kaggle has processed it)...")
+        res = datasets.sync(folder, ref, account, message="Synced by kfleet run push --local-data")
+        results.append(res)
+        options.dataset_sources = list(dict.fromkeys(list(options.dataset_sources) + [ref]))
+    return auto, results
+
+
 def cmd_run_push(args: argparse.Namespace, runner: KaggleRunner) -> int:
-    options = _run_options(args)
+    try:
+        options = _run_options(args)
+        _check_chain_flags(args)
+    except ValueError as e:
+        return fail(args, "", e)
+    max_chains = getattr(args, "max_chains", 1) or 1
+    if max_chains > 1:
+        from .scheduler import chain_params
+        options.params = chain_params(options.params, 1, max_chains, None)
 
     notes: list[str] = []
     if args.on_complete or args.on_error:
@@ -417,10 +474,17 @@ def cmd_run_push(args: argparse.Namespace, runner: KaggleRunner) -> int:
                          "add --watch (they still run now if the push itself fails).")
 
     say = (lambda *a, **k: None) if args.json else print
+    synced: list[dict[str, Any]] = []
     try:
+        auto_routed = False
         say(f"Preparing staging environment for '{args.notebook}'...")
         try:
-            job = runner.submit_job(options)
+            if getattr(args, "local_data", None):
+                auto_routed, synced = _sync_local_data(args, runner, options, say)
+            job = runner.submit_job(options, chain_index=1 if max_chains > 1 else None)
+            if auto_routed:
+                job.auto_routed = True
+                runner.save_job(job)
         except PreflightError as e:
             if args.json:
                 emit({"success": False, "error": str(e), "preflight": e.checks})
@@ -454,11 +518,28 @@ def cmd_run_push(args: argparse.Namespace, runner: KaggleRunner) -> int:
             print(f"{Style.RED}[!] Push failed:{Style.RESET}\n{job.error_message}", file=sys.stderr)
             return 1
 
+        extra: dict[str, Any] = {}
+        if synced:
+            extra["datasets"] = synced
+        if max_chains > 1:
+            from .scheduler import JobQueue
+            nxt = JobQueue(runner).queue_next_chunk(
+                job.id, options, job, 2, max_chains, getattr(args, "stop_file", None),
+                getattr(args, "max_runtime", None))
+            extra["next_chunk"] = nxt.id if nxt else None
+            say(f"{Style.CYAN}[*] Chunk 2 of {max_chains} queued as {nxt.id if nxt else '?'}; "
+                f"it starts when this run completes.{Style.RESET}")
+            wnote = _worker_note(runner)
+            if wnote:
+                notes.append(wnote)
+                say(f"{Style.YELLOW}[note] {wnote}{Style.RESET}")
+
         if args.json:
             if args.watch:
                 job = runner.run_job_sync(job.id, watch=True, auto_download=args.auto_download,
                                           timeout=options.timeout, push=False)
-            emit({"success": job.status != JobStatus.ERROR, "job": job.to_dict(), "notes": notes})
+            emit({"success": job.status != JobStatus.ERROR, "job": job.to_dict(), "notes": notes,
+                  **extra})
             return 0 if job.status != JobStatus.ERROR else 1
 
         print(f"{Style.GREEN}[+] Kernel pushed successfully! Status: {job.status}{Style.RESET}")
@@ -614,7 +695,9 @@ def cmd_queue_add(args: argparse.Namespace, runner: KaggleRunner) -> int:
     try:
         item = queue.add(_run_options(args), depends_on=args.after or [],
                          on_failure=args.on_failure, priority=args.priority,
-                         attach_outputs=args.attach_outputs, max_runtime=args.max_runtime)
+                         attach_outputs=args.attach_outputs or args.bridge,
+                         bridge_outputs=args.bridge, max_runtime=args.max_runtime,
+                         max_chains=args.max_chains, chain_stop_file=args.stop_file)
     except PreflightError as e:
         if args.json:
             emit({"success": False, "error": str(e), "preflight": e.checks})
@@ -694,6 +777,203 @@ def cmd_queue_clear(args: argparse.Namespace, runner: KaggleRunner) -> int:
     print(f"{Style.GREEN}[+] Removed {result['removed']} finished item(s)"
           + (f" and cancelled {result['cancelled']} pending item(s)" if args.pending else "")
           + f".{Style.RESET} {result['remaining']} left.")
+    return 0
+
+
+def cmd_run_sweep(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .scheduler import JobQueue
+    from .sweeps import parse_grid, plan_sweep
+
+    queue = JobQueue(runner)
+    try:
+        options = _run_options(args)
+        _check_chain_flags(args)
+        grid = parse_grid(args.grid)
+        group, items = plan_sweep(queue, options, grid, max_runs=args.max_runs,
+                                  priority=args.priority, max_runtime=args.max_runtime,
+                                  max_chains=args.max_chains, chain_stop_file=args.stop_file)
+    except PreflightError as e:
+        if args.json:
+            emit({"success": False, "error": str(e), "preflight": e.checks})
+            return 1
+        print(f"{Style.RED}[!] Preflight checks failed; nothing was queued:{Style.RESET}", file=sys.stderr)
+        _print_preflight(e)
+        return 1
+    except (ValueError, OSError) as e:
+        return fail(args, "Could not plan the sweep", e)
+
+    if not args.dry_run:
+        queue.add_many(items)
+    note = None if args.dry_run else _worker_note(runner)
+    runs = [{"item_id": i.id, "slug": i.options["slug"], "params": i.options["params"]} for i in items]
+    if args.json:
+        return emit({"success": True, "dry_run": args.dry_run, "sweep_id": group, "grid": grid,
+                     "count": len(items), "runs": runs,
+                     "items": [] if args.dry_run else [queue.public(i) for i in items],
+                     "notes": [note] if note else []})
+    verb = "Would queue" if args.dry_run else "Queued"
+    print(f"{Style.GREEN}[+] {verb} {len(items)} run(s){Style.RESET} as sweep {group} "
+          f"(account {options.account_id or 'active'}):")
+    rows = [[r["slug"], ", ".join(f"{k}={json.dumps(v)}" for k, v in r["params"].items())] for r in runs]
+    print(format_table(["Kernel slug", "Parameters"], rows))
+    if args.dry_run:
+        print(f"{Style.DIM}Dry run: nothing was queued.{Style.RESET}")
+    elif note:
+        print(f"{Style.YELLOW}[note] {note}{Style.RESET}")
+    return 0
+
+
+# -------------------------------------------------------------------------
+# Dataset Subcommands
+# -------------------------------------------------------------------------
+
+def cmd_dataset(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .datasets import DatasetManager, parse_dataset_ref, slug_for_dir
+
+    mgr = runner.account_manager
+    sub = args.subcommand
+    if sub not in ("sync", "status"):
+        return fail(args, "", "Use `kfleet dataset sync DIR` or `kfleet dataset status OWNER/SLUG`.")
+    try:
+        ref = getattr(args, "slug", None) if sub == "sync" else args.ref
+        owner = None
+        if ref and "/" in ref:
+            owner, _ = parse_dataset_ref(ref)
+        if args.account:
+            account = mgr.get_account(args.account)
+            if account is None:
+                raise ValueError(f"Account '{args.account}' not found.")
+        elif owner:
+            account = mgr.get_account(owner)
+            if account is None:
+                raise ValueError(f"No account '{owner}' here to upload as; pass --account.")
+        else:
+            account = mgr.get_active_account()
+            if account is None:
+                raise ValueError("No active account. Pass --account.")
+        datasets = DatasetManager(runner)
+        if sub == "status":
+            if not ref or "/" not in ref:
+                ref = f"{account.username}/{ref}"
+            state = datasets.status(ref, account)
+            if args.json:
+                return emit({"ref": ref, "exists": state is not None, "status": state,
+                             "username": account.username})
+            print(f"{ref}: {state or 'not found (or not visible to ' + account.username + ')'}")
+            return 0 if state else 1
+        if not ref:
+            ref = f"{account.username}/{slug_for_dir(args.dir)}"
+        elif "/" not in ref:
+            ref = f"{account.username}/{ref}"
+        if not args.json:
+            print(f"Uploading {args.dir} to {ref} as @{account.username} (private)...")
+        result = datasets.sync(args.dir, ref, account, title=args.title, message=args.message,
+                               dir_mode=args.dir_mode, wait=not args.no_wait)
+    except (ValueError, RuntimeError, OSError) as e:
+        return fail(args, "Dataset sync failed" if sub == "sync" else "", e)
+    if args.json:
+        return emit({"success": True, "dataset": result})
+    verb = "Created" if result["created"] else "Added a new version to"
+    print(f"{Style.GREEN}[+] {verb}{Style.RESET} {result['ref']} ({result['status']}): {result['url']}")
+    print(f"Attach it with `--dataset {result['ref']}`.")
+    return 0
+
+
+# -------------------------------------------------------------------------
+# Pipeline Subcommands
+# -------------------------------------------------------------------------
+
+def cmd_pipeline(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .pipelines import PipelineError, PipelineManager, load_definition
+
+    pm = PipelineManager(runner)
+    sub = args.subcommand or "list"
+
+    if sub in ("validate", "run"):
+        try:
+            defn = load_definition(args.file)
+            base = Path(args.file).expanduser().resolve().parent
+            if sub == "validate" or args.dry_run:
+                result = pm.validate(defn, base)
+            else:
+                result = pm.run(defn, base, source=str(Path(args.file).resolve()))
+        except PipelineError as e:
+            if args.json:
+                emit({"success": False, "valid": False, "error": str(e), "errors": e.errors})
+                return 1
+            print(f"{Style.RED}[!] The pipeline is not valid; nothing was queued:{Style.RESET}",
+                  file=sys.stderr)
+            for err in e.errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+        except (ValueError, OSError) as e:
+            return fail(args, "", e)
+        if sub == "validate" or args.dry_run:
+            if args.json:
+                return emit({"success": True, **result})
+            print(f"{Style.GREEN}[+] {result['name']} is valid{Style.RESET} ({len(result['stages'])} stages):")
+            for st in result["stages"]:
+                extra = " + bridge" if st["bridge_outputs"] else (" + outputs" if st["attach_outputs"] else "")
+                print(f"  {st['stage']:<16} {Path(st['notebook']).name:<32} account {st['account'] or 'active'}"
+                      f"{extra}" + (f", {st['max_chains']} chunks" if st["max_chains"] > 1 else ""))
+            for w in result["warnings"]:
+                print(f"{Style.YELLOW}[warn] {w}{Style.RESET}")
+            return 0
+        note = _worker_note(runner)
+        if args.json:
+            return emit({"success": True, "pipeline": result, "notes": [note] if note else []})
+        print(f"{Style.GREEN}[+] Queued pipeline {result['name']}{Style.RESET} as {result['id']} "
+              f"({len(result['stages'])} stages). Follow it with `kfleet pipeline status {result['id']}`.")
+        for w in result["warnings"]:
+            print(f"{Style.YELLOW}[warn] {w}{Style.RESET}")
+        if note:
+            print(f"{Style.YELLOW}[note] {note}{Style.RESET}")
+        return 0
+
+    if sub == "list":
+        records = pm.list()
+        rows_json = []
+        for r in records:
+            row = {k: r.get(k) for k in ("id", "name", "created_at", "finished_at", "source")}
+            row["state"] = r.get("state") if r.get("finished_at") else pm.status(r)["state"]
+            rows_json.append(row)
+        if args.json:
+            return emit({"pipelines": rows_json})
+        if not records:
+            print(f"{Style.YELLOW}No pipelines yet.{Style.RESET} Start one with `kfleet pipeline run fleet.json`.")
+            return 0
+        print(format_table(["Pipeline", "Name", "State", "Created"],
+                           [[r["id"], r["name"] or "", r["state"] or "",
+                             (r["created_at"] or "")[:16].replace("T", " ")] for r in rows_json]))
+        return 0
+
+    record = pm.latest(getattr(args, "pipeline", None))
+    if record is None:
+        return fail(args, "", f"Pipeline '{args.pipeline}' not found." if getattr(args, "pipeline", None)
+                    else "No pipelines yet.")
+    if sub == "cancel":
+        result = pm.cancel(record)
+        if args.json:
+            return emit({"success": True, **result})
+        print(f"{Style.GREEN}[+] Cancelled {len(result['cancelled'])} pending stage run(s){Style.RESET} of "
+              f"{record['id']}. Runs already on Kaggle keep going.")
+        return 0
+
+    st = pm.status(record)
+    if args.json:
+        return emit({"pipeline": st})
+    color = {"COMPLETE": Style.GREEN, "FAILED": Style.RED}.get(st["state"], Style.YELLOW)
+    print(f"\n{Style.BOLD}{st['name']}{Style.RESET} ({st['id']}): {color}{st['state']}{Style.RESET}\n")
+    rows = []
+    for r in st["stages_detail"]:
+        c = {"done": Style.GREEN, "failed": Style.RED}.get(r["outcome"], Style.YELLOW)
+        job = f"{r.get('job_id') or '-'}" + (f" ({r['job_status']})" if r.get("job_status") else "")
+        if r.get("max_chains", 1) and r.get("max_chains", 1) > 1:
+            job += f" [chunk {r.get('chunks')}/{r['max_chains']}]"
+        rows.append([r["stage"], f"{c}{r['state']}{Style.RESET}", r.get("username") or "-", job,
+                     (r.get("reason") or "")[:60]])
+    print(format_table(["Stage", "Queue state", "Account", "Job", "Note"], rows))
+    print()
     return 0
 
 
@@ -1015,6 +1295,17 @@ def _add_run_flags(p: argparse.ArgumentParser) -> None:
                    help="Upload a copy without saved cell outputs (your file is not changed)")
     p.add_argument("--force", action="store_true",
                    help="Push even if preflight checks fail (busy account, quota, empty notebook)")
+    p.add_argument("--param", action="append", metavar="KEY=VALUE",
+                   help="Set a notebook variable in the uploaded copy (repeatable). VALUE is parsed as "
+                        "JSON when it can be (1e-4, true, [1,2]), else kept as a string. Put defaults "
+                        "in a cell tagged 'parameters' to override them")
+    p.add_argument("--max-chains", type=int, default=1, metavar="N",
+                   help="Run in up to N chunks for jobs longer than Kaggle's 12 h limit: each chunk "
+                        "runs on the same account and slug with the previous chunk's output under "
+                        "/kaggle/input/<slug>/ (needs a worker)")
+    p.add_argument("--stop-file", metavar="NAME",
+                   help="With --max-chains: skip the remaining chunks once a chunk writes this file "
+                        "to /kaggle/working (for example DONE)")
 
 
 def _build_subcommands(subparsers: Any) -> None:
@@ -1098,6 +1389,19 @@ def _build_subcommands(subparsers: Any) -> None:
                                  "Event JSON on stdin, KFLEET_* environment variables")
     p_run_push.add_argument("--on-error", metavar="CMD",
                             help="Shell command to run if the job fails or is cancelled")
+    p_run_push.add_argument("--local-data", action="append", metavar="DIR",
+                            help="Upload this folder as a private dataset of the run's account "
+                                 "(new version if it exists) and attach it (repeatable)")
+
+    # run sweep
+    p_run_sw = _add(run_sub, "sweep", help="Queue one run per combination of --grid values")
+    _add_run_flags(p_run_sw)
+    p_run_sw.add_argument("--grid", action="append", required=True, metavar="KEY=V1,V2",
+                          help="Values to sweep for one parameter (repeatable; JSON list allowed)")
+    p_run_sw.add_argument("--max-runs", type=int, default=16,
+                          help="Refuse grids with more combinations than this (default 16)")
+    p_run_sw.add_argument("--priority", type=int, default=0, help="Queue priority (default 0)")
+    p_run_sw.add_argument("--dry-run", action="store_true", help="Show the runs without queueing them")
 
     # run status
     p_run_st = _add(run_sub, "status", help="Check status of a job")
@@ -1132,12 +1436,48 @@ def _build_subcommands(subparsers: Any) -> None:
     p_q_add.add_argument("--attach-outputs", action="store_true",
                          help="Attach the --after runs' outputs as kernel sources; the run then "
                               "uses the same account as its dependencies")
+    p_q_add.add_argument("--bridge", action="store_true",
+                         help="Like --attach-outputs, but the run may use another account: outputs "
+                              "from other accounts are uploaded as a private dataset of that account")
     p_q_ls = _add(q_sub, "list", help="Show pending items (--all for finished ones too)")
     p_q_ls.add_argument("--all", action="store_true", help="Include dispatched, failed and cancelled items")
     p_q_cancel = _add(q_sub, "cancel", help="Cancel a pending item")
     p_q_cancel.add_argument("item", help="Queue item id")
     p_q_clear = _add(q_sub, "clear", help="Remove finished items from the queue")
     p_q_clear.add_argument("--pending", action="store_true", help="Also cancel and remove pending items")
+
+    # 3d. dataset
+    p_ds = _add(subparsers, "dataset", help="Upload local folders as private Kaggle datasets")
+    ds_sub = p_ds.add_subparsers(dest="subcommand", help="Dataset action")
+    p_ds_sync = _add(ds_sub, "sync", help="Create a dataset from a folder, or add a new version")
+    p_ds_sync.add_argument("dir", help="Local folder to upload (it is not modified)")
+    p_ds_sync.add_argument("--slug", metavar="[OWNER/]SLUG",
+                           help="Dataset id (default: <account>/kfleet-<folder name>)")
+    p_ds_sync.add_argument("--account", "-a", help="Account to upload as (default: the owner in --slug, "
+                                                     "else the active account)")
+    p_ds_sync.add_argument("--title", help="Dataset title for a new dataset")
+    p_ds_sync.add_argument("--message", "-m", help="Version notes")
+    p_ds_sync.add_argument("--dir-mode", choices=["zip", "tar", "skip"], default="zip",
+                           help="How to upload sub-folders (default zip)")
+    p_ds_sync.add_argument("--no-wait", action="store_true",
+                           help="Return after the upload instead of waiting until Kaggle has processed it")
+    p_ds_st = _add(ds_sub, "status", help="Is a dataset ready?")
+    p_ds_st.add_argument("ref", help="OWNER/SLUG (or SLUG for the account's own)")
+    p_ds_st.add_argument("--account", "-a", help="Account to ask as")
+
+    # 3e. pipeline
+    p_pl = _add(subparsers, "pipeline", help="Multi-stage pipelines from fleet.json / fleet.toml")
+    pl_sub = p_pl.add_subparsers(dest="subcommand", help="Pipeline action")
+    p_pl_val = _add(pl_sub, "validate", help="Check a pipeline file without queueing anything")
+    p_pl_val.add_argument("file", help="fleet.json (or fleet.toml on Python 3.11+)")
+    p_pl_run = _add(pl_sub, "run", help="Queue every stage of a pipeline")
+    p_pl_run.add_argument("file", help="fleet.json (or fleet.toml on Python 3.11+)")
+    p_pl_run.add_argument("--dry-run", action="store_true", help="Validate and show the plan only")
+    p_pl_st = _add(pl_sub, "status", help="Stage-by-stage state of a pipeline run")
+    p_pl_st.add_argument("pipeline", nargs="?", help="Pipeline run id or name (default: latest)")
+    _add(pl_sub, "list", help="List pipeline runs")
+    p_pl_cancel = _add(pl_sub, "cancel", help="Cancel the stages of a run that have not started")
+    p_pl_cancel.add_argument("pipeline", help="Pipeline run id or name")
 
     # 3c. worker
     p_wk = _add(subparsers, "worker",
@@ -1180,7 +1520,8 @@ def _build_subcommands(subparsers: Any) -> None:
                            help="Command; gets event JSON on stdin and KFLEET_* environment variables")
     p_ntf_ev = _add(ntf_sub, "events", help="Choose which events notify")
     p_ntf_ev.add_argument("events", nargs="+", metavar="EVENT",
-                          help="COMPLETE DOWNLOADED ERROR CANCELLED QUEUE_EMPTY TOKEN_INVALID")
+                          help="COMPLETE DOWNLOADED ERROR CANCELLED QUEUE_EMPTY TOKEN_INVALID "
+                               "PIPELINE_DONE")
     p_ntf_rm = _add(ntf_sub, "remove", help="Remove a channel")
     p_ntf_rm.add_argument("channel", choices=["telegram", "webhook", "command"])
     _add(ntf_sub, "test", help="Send a test notification to every channel")
@@ -1258,6 +1599,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_run_logs(args, runner)
         elif args.subcommand == "download":
             return cmd_run_download(args, runner)
+        elif args.subcommand == "sweep":
+            return cmd_run_sweep(args, runner)
         else:
             print(f"Unknown run subcommand: {args.subcommand}", file=sys.stderr)
             return 1
@@ -1268,6 +1611,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.subcommand is None:
             args.all = False
         return handlers[args.subcommand](args, runner)
+
+    elif args.command == "dataset":
+        if not getattr(args, "subcommand", None):
+            build_parser().parse_args(["dataset", "--help"])
+        return cmd_dataset(args, runner)
+
+    elif args.command == "pipeline":
+        return cmd_pipeline(args, runner)
 
     elif args.command == "worker":
         if not hasattr(args, "subcommand"):

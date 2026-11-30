@@ -210,6 +210,13 @@ class KaggleRunner:
                     f"Notebook carries {out_bytes / 1e6:.1f} MB of saved cell outputs. "
                     "Use --strip-outputs to upload a copy without them.")
 
+        if options.params:
+            from .notebook_manager import validate_params
+            try:
+                validate_params(options.params)
+            except ValueError as e:
+                add("error", "params_invalid", str(e))
+
         kind = run_kind(options)
         if account is not None:
             if account.status == "invalid":
@@ -236,7 +243,7 @@ class KaggleRunner:
 
         if options.force:
             for c in checks:
-                if c["level"] == "error" and c["code"] != "notebook_invalid":
+                if c["level"] == "error" and c["code"] not in ("notebook_invalid", "params_invalid"):
                     c["level"] = "warning"
                     c["message"] += " (ignored: --force)"
         return checks
@@ -401,7 +408,8 @@ class KaggleRunner:
             doc["jobs"] = jobs_list
             self.storage.save_jobs(doc)
 
-    def submit_job(self, options: RunOptions, queue_item_id: str | None = None) -> JobRecord:
+    def submit_job(self, options: RunOptions, queue_item_id: str | None = None,
+                   chain_index: int | None = None) -> JobRecord:
         """
         Resolve the account, run preflight checks, prepare the staging
         directory and register a new queued job.
@@ -455,6 +463,8 @@ class KaggleRunner:
             auto_download=options.auto_download,
             download_dir=str(self.outputs_dir / slug),
             queue_item_id=queue_item_id,
+            params=dict(options.params or {}),
+            chain_index=chain_index,
         )
 
         self.save_job(job)

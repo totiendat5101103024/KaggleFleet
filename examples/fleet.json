@@ -1,0 +1,18 @@
+{
+  "name": "paper-v1",
+  "description": "Data prep -> features -> two training variants -> evaluation -> report",
+  "defaults": {"account": "auto", "accelerator": "NvidiaTeslaT4", "strip_outputs": true},
+  "stages": [
+    {"id": "prep", "notebook": "../tests/fixtures/notebooks/00_data_prep.ipynb", "accelerator": "None"},
+    {"id": "features", "notebook": "../tests/fixtures/notebooks/01_extract_features.ipynb", "after": "prep"},
+    {"id": "train_closed", "notebook": "../tests/fixtures/notebooks/02_train_closed_end.ipynb",
+     "after": "features", "params": {"epochs": 30, "lr": 0.0003},
+     "max_runtime": 39600, "max_chains": 2, "stop_file": "DONE"},
+    {"id": "train_open", "notebook": "../tests/fixtures/notebooks/03_train_open_end.ipynb",
+     "after": "features", "params": {"epochs": 30}},
+    {"id": "evaluate", "notebook": "../tests/fixtures/notebooks/04_evaluate.ipynb",
+     "after": ["train_closed", "train_open"]},
+    {"id": "report", "notebook": "../tests/fixtures/notebooks/05_results_report.ipynb",
+     "after": "evaluate", "accelerator": "None"}
+  ]
+}

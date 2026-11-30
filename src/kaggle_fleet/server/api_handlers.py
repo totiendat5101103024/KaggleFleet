@@ -15,6 +15,7 @@ from ..account_manager import AccountManager
 from ..models import JobStatus, RunOptions
 from ..notebook_manager import NotebookManager
 from ..kaggle_runner import KaggleRunner, PreflightError, empty_usage, quota_info
+from ..notebook_manager import validate_params
 from ..scheduler import JobQueue
 from ..storage import StorageEngine
 from ..worker import worker_status
@@ -71,6 +72,12 @@ class ApiDispatcher:
 
             elif resource == "queue":
                 return self._handle_queue(method, clean_path[2:], query, body_data or {})
+
+            elif resource == "sweeps":
+                return self._handle_sweeps(method, clean_path[2:], body_data or {})
+
+            elif resource == "pipelines":
+                return self._handle_pipelines(method, clean_path[2:], body_data or {})
 
             return 404, {"error": f"Unknown API endpoint: /{'/'.join(clean_path)}"}
 
@@ -356,8 +363,14 @@ class ApiDispatcher:
             auto_download=bool(body.get("auto_download", True)),
             strip_outputs=bool(body.get("strip_outputs", False)),
             force=bool(body.get("force", False)),
+            params=validate_params(body.get("params")),
         )
         return options, max_runtime
+
+    @staticmethod
+    def _chain_args(body: dict[str, Any]) -> dict[str, Any]:
+        return {"max_chains": int(body.get("max_chains", 1) or 1),
+                "chain_stop_file": body.get("stop_file") or None}
 
     # -------------------------------------------------------------------------
     # /api/queue
@@ -392,7 +405,9 @@ class ApiDispatcher:
                         on_failure=str(body.get("on_failure", "stop")),
                         priority=int(body.get("priority", 0) or 0),
                         attach_outputs=bool(body.get("attach_outputs", False)),
+                        bridge_outputs=bool(body.get("bridge_outputs", False)),
                         max_runtime=max_runtime,
+                        **self._chain_args(body),
                     )
                 except PreflightError as e:
                     return 409, {"error": str(e), "preflight": e.checks}
@@ -422,6 +437,83 @@ class ApiDispatcher:
         return 404, {"error": "Endpoint Not Found"}
 
     # -------------------------------------------------------------------------
+    # /api/sweeps
+    # -------------------------------------------------------------------------
+    def _handle_sweeps(self, method: str, sub_path: list[str], body: dict[str, Any]
+                       ) -> tuple[int, dict[str, Any]]:
+        from ..sweeps import DEFAULT_MAX_RUNS, parse_grid, plan_sweep
+
+        queue = JobQueue(self.runner)
+        if sub_path:
+            if method != "GET":
+                return 405, {"error": "Method Not Allowed"}
+            items = queue.group_items(sub_path[0])
+            if not items:
+                return 404, {"error": f"Sweep '{sub_path[0]}' not found in the queue"}
+            return 200, {"sweep_id": sub_path[0], "items": [queue.public(i) for i in items]}
+        if method != "POST":
+            return 405, {"error": "Method Not Allowed"}
+        if not body.get("notebook"):
+            return 400, {"error": "Missing 'notebook' parameter"}
+        grid = body.get("grid")
+        if not isinstance(grid, dict):
+            return 400, {"error": "'grid' must be an object of NAME: [values]"}
+        options, max_runtime = self._run_options(body)
+        try:
+            group, items = plan_sweep(
+                queue, options, parse_grid(grid),
+                max_runs=int(body.get("max_runs", DEFAULT_MAX_RUNS) or DEFAULT_MAX_RUNS),
+                priority=int(body.get("priority", 0) or 0), max_runtime=max_runtime,
+                **self._chain_args(body))
+        except PreflightError as e:
+            return 409, {"error": str(e), "preflight": e.checks}
+        except FileNotFoundError as e:
+            return 404, {"error": str(e)}
+        dry_run = bool(body.get("dry_run", False))
+        if not dry_run:
+            queue.add_many(items)
+        return (200 if dry_run else 201), {
+            "success": True, "dry_run": dry_run, "sweep_id": group, "count": len(items),
+            "runs": [{"item_id": i.id, "slug": i.options["slug"], "params": i.options["params"]}
+                     for i in items],
+        }
+
+    # -------------------------------------------------------------------------
+    # /api/pipelines
+    # -------------------------------------------------------------------------
+    def _handle_pipelines(self, method: str, sub_path: list[str], body: dict[str, Any]
+                          ) -> tuple[int, dict[str, Any]]:
+        from ..pipelines import PipelineError, PipelineManager
+
+        pm = PipelineManager(self.runner)
+        if not sub_path:
+            if method == "GET":
+                return 200, {"pipelines": [
+                    {k: r.get(k) for k in ("id", "name", "state", "created_at", "finished_at")}
+                    for r in pm.list()]}
+            if method != "POST":
+                return 405, {"error": "Method Not Allowed"}
+            defn = body.get("definition")
+            if not isinstance(defn, dict):
+                return 400, {"error": "'definition' must be a pipeline object (the contents of fleet.json)"}
+            try:
+                if body.get("validate_only") or body.get("dry_run"):
+                    return 200, {"success": True, **pm.validate(defn)}
+                record = pm.run(defn, source="api")
+            except PipelineError as e:
+                return 400, {"error": str(e), "errors": e.errors}
+            return 201, {"success": True, "pipeline": record}
+
+        record = pm.get(sub_path[0])
+        if record is None:
+            return 404, {"error": f"Pipeline '{sub_path[0]}' not found"}
+        if len(sub_path) == 1 and method == "GET":
+            return 200, {"pipeline": pm.status(record)}
+        if len(sub_path) == 1 and method == "DELETE":
+            return 200, {"success": True, **pm.cancel(record)}
+        return 404, {"error": "Endpoint Not Found"}
+
+    # -------------------------------------------------------------------------
     # /api/runs
     # -------------------------------------------------------------------------
     def _handle_runs(
@@ -448,15 +540,29 @@ class ApiDispatcher:
 
                 options, max_runtime = self._run_options(body)
                 accelerator, auto_download = options.accelerator, options.auto_download
+                chain = self._chain_args(body)
+                if chain["max_chains"] > 1:
+                    from ..scheduler import MAX_CHAINS, chain_params, validate_stop_file
+                    if chain["max_chains"] > MAX_CHAINS:
+                        return 400, {"error": f"max_chains must be at most {MAX_CHAINS}"}
+                    validate_stop_file(chain["chain_stop_file"])
+                    options.params = chain_params(options.params, 1, chain["max_chains"], None)
 
                 # Resolve the account ("auto" picks one), run preflight checks, stage.
                 try:
-                    job = self.runner.submit_job(options)
+                    job = self.runner.submit_job(
+                        options, chain_index=1 if chain["max_chains"] > 1 else None)
                 except PreflightError as e:
                     return 409, {"error": str(e), "preflight": e.checks}
 
                 # Push directly
                 job = self.runner.push_job(job.id, accelerator=accelerator, timeout=max_runtime)
+                extra: dict[str, Any] = {}
+                if chain["max_chains"] > 1 and job.status != JobStatus.ERROR:
+                    nxt = JobQueue(self.runner).queue_next_chunk(
+                        job.id, options, job, 2, chain["max_chains"], chain["chain_stop_file"],
+                        max_runtime)
+                    extra["next_chunk"] = nxt.id if nxt else None
 
                 # A worker (in this server or `kfleet worker`) polls and downloads
                 # every pushed job. Without one, watch this job in a thread.
@@ -464,7 +570,7 @@ class ApiDispatcher:
                         and not worker_status(self.storage.base_dir)["running"]):
                     self.runner.run_job_async(job.id, auto_download=True, poll_interval=10)
 
-                return 201, {"success": True, "job": job.to_dict()}
+                return 201, {"success": True, "job": job.to_dict(), **extra}
             else:
                 return 405, {"error": "Method Not Allowed"}
 

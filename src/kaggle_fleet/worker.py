@@ -252,6 +252,7 @@ class FleetWorker:
                 summary["errors"].append(f"dispatch: {e}")
             for ev in summary["dispatch"]:
                 self.log(_describe_dispatch(ev))
+            self._check_pipelines(summary)
             self._check_queue_empty()
 
         summary["queue"] = self.queue.counts()
@@ -300,6 +301,19 @@ class FleetWorker:
                 continue
             summary["downloaded"].append({"job_id": job.id, "output_dir": out})
             self.log(f"downloaded outputs of {job.kernel_id} to {out}")
+
+    def _check_pipelines(self, summary: dict[str, Any]) -> None:
+        from .pipelines import PipelineManager
+
+        try:
+            finished = PipelineManager(self.runner).check_finished()
+        except Exception as e:  # keep the loop alive
+            summary["errors"].append(f"pipelines: {e}")
+            return
+        summary["pipelines_finished"] = [{"pipeline_id": r["id"], "state": r["state"]}
+                                         for r in finished]
+        for r in finished:
+            self.log(f"pipeline {r['name']} ({r['id']}) finished {r['state']}")
 
     def _check_queue_empty(self) -> None:
         drained = self.queue.is_drained()
@@ -352,9 +366,10 @@ class FleetWorker:
 def _describe_dispatch(ev: dict[str, Any]) -> str:
     kind = ev.get("event")
     if kind == "dispatched":
-        return f"pushed queue item {ev['item_id']} as {ev['job_id']} on @{ev.get('username')}"
+        nxt = f"; next chunk queued as {ev['next_chunk']}" if ev.get("next_chunk") else ""
+        return f"pushed queue item {ev['item_id']} as {ev['job_id']} on @{ev.get('username')}{nxt}"
     if kind == "retry":
-        return (f"Kaggle rejected {ev['item_id']}; retrying in {ev['retry_in_seconds']}s: "
+        return (f"queue item {ev['item_id']} not pushed; retrying in {ev['retry_in_seconds']}s: "
                 f"{ev.get('reason', '')}")
     return f"queue item {ev.get('item_id')} {kind}: {ev.get('reason', '')}"
 

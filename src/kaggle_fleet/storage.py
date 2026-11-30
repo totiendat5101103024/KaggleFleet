@@ -34,6 +34,7 @@ class StorageEngine:
         self.accounts_file = self.base_dir / "accounts.json"
         self.jobs_file = self.base_dir / "jobs.json"
         self.queue_file = self.base_dir / "queue.json"
+        self.pipelines_file = self.base_dir / "pipelines.json"
         self._lock = threading.RLock()
         self._depth = 0
         self._lock_fh: Any = None
@@ -141,3 +142,13 @@ class StorageEngine:
         """Save the run queue atomically with 0600 permissions."""
         with self._lock:
             self._atomic_write(self.queue_file, data, mode=0o600)
+
+    def load_pipelines(self) -> dict[str, Any]:
+        """Load pipeline run records (see `kaggle_fleet.pipelines`)."""
+        with self._lock:
+            return self._safe_read(self.pipelines_file, lambda: {"pipelines": []})
+
+    def save_pipelines(self, data: dict[str, Any]) -> None:
+        """Save pipeline run records atomically with 0600 permissions."""
+        with self._lock:
+            self._atomic_write(self.pipelines_file, data, mode=0o600)

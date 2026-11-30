@@ -65,9 +65,14 @@ Account objects never include credentials: `credentials` is always `{}`.
   "max_runtime_hours": 4,
   "dataset_sources": ["bob/preprocessed-data"],
   "title": "optional",
-  "slug": "optional"
+  "slug": "optional",
+  "params": {"lr": 0.0003, "seed": 1},   // notebook variables injected into the uploaded copy
+  "max_chains": 1,                        // >1: queue the next chunk (needs a worker)
+  "stop_file": "DONE"                     // with max_chains: stop early once a chunk writes it
 }
 ```
+
+With `max_chains` above 1, the response also has `next_chunk`, the queue item id of chunk 2.
 
 It returns `201 {"success": true, "job": {...}}`. The background worker (in `kfleet serve`, or a separate
 `kfleet worker`) then polls the run and, if `auto_download` is set, downloads its outputs. If Kaggle rejects the push, the job comes back with
@@ -79,7 +84,7 @@ estimated quota left. The job then has `"auto_routed": true`.
 Preflight checks run before anything is pushed. If one fails, the response is
 `409 {"error": "...", "preflight": [{"level": "error", "code": "no_code", "message": "..."}]}` and no
 quota is used. The codes are `notebook_invalid`, `no_code`, `account_invalid`, `account_busy`,
-`quota_exhausted`, plus the warnings `quota_low` and `large_outputs`. Send `"force": true` to push anyway.
+`quota_exhausted`, `params_invalid`, plus the warnings `quota_low` and `large_outputs`. Send `"force": true` to push anyway.
 Warnings and forced checks are returned in `job.preflight_warnings`.
 
 ## Queue
@@ -104,9 +109,48 @@ has a free session. See the README's "Queue and background worker" section for t
   "depends_on": ["q_20261130_101200_nb-00-data-p_3f2a"],   // queue item ids or job ids / slugs
   "on_failure": "stop",          // or "continue"
   "priority": 0,
-  "attach_outputs": true         // attach dependencies' outputs; runs on their account
+  "attach_outputs": true,        // attach dependencies' outputs; runs on their account
+  "bridge_outputs": false,       // allow another account: copy outputs there as a private dataset
+  "params": {"lr": 0.0003},
+  "max_chains": 3,               // chunks for a run longer than 12 h
+  "stop_file": "DONE"
 }
 ```
 
 It returns `201 {"success": true, "item": {...}}`. Notebook preflight failures return `409` with
 `preflight`, an unknown notebook `404`, and an unknown account or dependency `400`.
+
+## Sweeps
+
+| Method | Path | Body | Description |
+|---|---|---|---|
+| POST | `/api/sweeps` | see below | Queue one run per combination of `grid` values |
+| GET | `/api/sweeps/:id` | | The sweep's queue items |
+
+```jsonc
+{
+  "notebook": "train.ipynb",
+  "account_id": "auto",
+  "grid": {"lr": [0.0001, 0.0003], "seed": [1, 2]},
+  "params": {"epochs": 10},      // shared by every run
+  "max_runs": 16,                // refuse larger grids
+  "dry_run": false               // true: return the plan, queue nothing (200)
+}
+```
+
+Any other `POST /api/queue` field is also accepted. Each run gets its own kernel slug (for example
+`nb-train-lr-0-0001-seed-1`). The response is `201 {"success": true, "sweep_id": "sw_...", "count": 4,
+"runs": [{"item_id", "slug", "params"}]}`.
+
+## Pipelines
+
+| Method | Path | Body | Description |
+|---|---|---|---|
+| GET | `/api/pipelines` | | Pipeline runs, newest first |
+| POST | `/api/pipelines` | `{"definition": {...}, "validate_only": false}` | Validate, then queue every stage |
+| GET | `/api/pipelines/:id` | | Overall `state` and `stages_detail` |
+| DELETE | `/api/pipelines/:id` | | Cancel the stages that have not started |
+
+`definition` is the content of a `fleet.json` file (see the README). Notebook paths are resolved against
+the server's notebooks directory. An invalid definition returns `400 {"error", "errors": [...]}` and
+queues nothing.

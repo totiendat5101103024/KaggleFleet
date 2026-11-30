@@ -65,6 +65,8 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 - [Quick start](#quick-start)
 - [Adding co-author accounts](#adding-co-author-accounts)
 - [Running notebooks](#running-notebooks)
+- [Queue and background worker](#queue-and-background-worker)
+- [Parameters, sweeps, long runs, datasets and pipelines](#parameters-sweeps-long-runs-datasets-and-pipelines)
 - [Web panel](#web-panel)
 - [Using KaggleFleet from AI agents and scripts](#using-kagglefleet-from-ai-agents-and-scripts)
 - [Configuration](#configuration)
@@ -252,6 +254,7 @@ kfleet queue clear                 # drop finished items (--pending also cancels
 | `--on-failure stop\|continue` | If a dependency fails, skip this item (`stop`, the default) or run it anyway |
 | `--priority N` | Higher numbers are pushed first (default 0) |
 | `--attach-outputs` | Attach the dependencies' outputs as kernel sources. The item then runs on the same account as its dependencies, because private kernels can't be read from another account. |
+| `--bridge` | Like `--attach-outputs`, but the item may run on another account. Outputs from other accounts are downloaded and uploaded as a private dataset of the account that runs it. With `--account auto`, the dependencies' account is still preferred when it has a free session. |
 
 The queue is careful with quota. An account never gets more than 2 active runs from it. If Kaggle
 turns a push down for a temporary reason (session limit, rate limit), the item goes back to waiting and
@@ -259,6 +262,92 @@ is retried with growing delays, from 2 minutes up to 1 hour, at most 8 times. If
 quota is used up, the item waits for the reset. If a push fails in a way that leaves it unclear whether
 Kaggle started the run (a timeout, or the worker being killed mid-push), the item is marked `FAILED` and
 is never pushed again automatically. Check kaggle.com before queueing it again.
+
+## Parameters, sweeps, long runs, datasets and pipelines
+
+These features all go through the queue, so they need a running `kfleet worker` or `kfleet serve`.
+
+**Parameters.** `--param KEY=VALUE` (repeatable, on `run push` and `queue add`) sets a variable in the
+uploaded copy of the notebook. Your file is not changed. Values are read as JSON when they can be
+(`1e-4`, `true`, `[64,64]`) and as strings otherwise. Like papermill, the assignments go in a new cell
+right after the cell tagged `parameters`, so they override the defaults there. Without such a cell, they
+go at the top. The values are also available as the dict `FLEET_PARAMS`.
+
+**Sweeps.** `run sweep` queues one run per combination of grid values. Each run gets its own kernel slug,
+so runs don't overwrite each other on Kaggle. With `--account auto`, they spread over every account with
+a free session.
+
+```bash
+kfleet run sweep 02_train.ipynb --grid lr=1e-4,3e-4 --grid seed=1,2 --account auto --dry-run
+kfleet run sweep 02_train.ipynb --grid lr=1e-4,3e-4 --grid seed=1,2 --account auto --param epochs=30
+```
+
+Each combination is a separate run that uses quota, so grids larger than `--max-runs` (default 16) are
+refused.
+
+**Runs longer than 12 hours.** `--max-chains N` splits a run into up to N chunks on the same account and
+kernel slug. When chunk *k* completes, the worker pushes chunk *k+1* with chunk *k*'s output attached, so
+checkpoints saved to `/kaggle/working/` show up under `/kaggle/input/<slug>/`. The notebook receives
+`FLEET_CHAIN_INDEX`, `FLEET_MAX_CHAINS` and `FLEET_RESUME_DIR` (`None` in chunk 1):
+
+```python
+import os, time
+start = time.time()
+ckpt = os.path.join(FLEET_RESUME_DIR, "ckpt.pt") if FLEET_RESUME_DIR else None
+# ... load ckpt if present, then train; stop well before --max-runtime and save to /kaggle/working ...
+if finished:
+    open("/kaggle/working/DONE", "w").close()      # with --stop-file DONE, later chunks are skipped
+```
+
+```bash
+kfleet queue add 02_train.ipynb --account bob --max-chains 3 --max-runtime 39600 --stop-file DONE
+```
+
+A chunk that fails stops the chain. A kernel stopped by Kaggle's time limit may not keep its outputs, so
+make the notebook stop on its own and use `--max-runtime` only as a safety net. Anything queued with
+`--after` the chained run waits for its last chunk. `run push --max-chains` pushes chunk 1 right away and
+queues the rest.
+
+**Local data.** `kfleet dataset sync ./data` uploads a folder as a private dataset
+(`<account>/kfleet-data`, or `--slug`), or adds a new version if it exists, then waits until Kaggle has
+processed it. The folder is not modified, sub-folders are uploaded as zip archives (`--dir-mode`), and
+hidden files are skipped. `run push --local-data ./data` does the same for the run's account and attaches
+the dataset. `kfleet dataset status OWNER/SLUG` reports whether it is ready.
+
+**Pipelines.** Describe a multi-stage workflow in `fleet.json` (or `fleet.toml` on Python 3.11+). Notebook
+paths are relative to the file:
+
+```json
+{
+  "name": "paper-v1",
+  "defaults": {"account": "auto"},
+  "stages": [
+    {"id": "prep",     "notebook": "00_data_prep.ipynb", "accelerator": "None"},
+    {"id": "features", "notebook": "01_extract_features.ipynb", "after": "prep"},
+    {"id": "train",    "notebook": "02_train.ipynb", "after": "features",
+     "params": {"epochs": 30}, "max_chains": 2, "max_runtime": 39600, "stop_file": "DONE"},
+    {"id": "report",   "notebook": "05_results_report.ipynb", "after": "train", "accelerator": "None"}
+  ]
+}
+```
+
+```bash
+kfleet pipeline validate fleet.json     # checks every stage, dependency and notebook; queues nothing
+kfleet pipeline run fleet.json          # queues every stage at once
+kfleet pipeline status                  # latest run, stage by stage (or pass an id or name)
+kfleet pipeline list
+kfleet pipeline cancel <id>             # cancels stages that have not started
+```
+
+Stage keys: `id`, `notebook`, `after`, `account`, `accelerator`, `internet`, `datasets`, `competitions`,
+`kernel_sources`, `models`, `params`, `max_runtime` (seconds), `max_chains`, `stop_file`,
+`attach_outputs`, `bridge`, `on_failure`, `priority`, `slug`, `title`, `strip_outputs`, `auto_download`
+and `force`. Any of them except `id`, `notebook`, `after`, `slug` and `title` can go in `defaults`.
+A stage with `after` attaches its dependencies' outputs unless `"attach_outputs": false`. With an
+automatic account, it runs on the dependencies' account. When a stage names its own `account`, outputs
+from other accounts come through a dataset bridge (`"bridge": false` turns that off). The worker sends a
+`PIPELINE_DONE` notification when every stage has finished. A complete example is in
+[`examples/fleet.json`](examples/fleet.json).
 
 ## Notifications
 
@@ -280,8 +369,8 @@ error text are masked before a message is sent.
 
 Notifications are sent by the `kfleet` process that notices a change: `kfleet worker`, `kfleet serve`,
 `run push --watch` or `run status`. Run a worker to get them without watching. The worker also sends
-`QUEUE_EMPTY` once every queued run has been started and has finished, and an `ERROR` when a queued run
-can't be started.
+`QUEUE_EMPTY` once every queued run has been started and has finished, an `ERROR` when a queued run
+can't be started, and `PIPELINE_DONE` when every stage of a pipeline has finished.
 
 ## Usage reports
 
@@ -384,8 +473,12 @@ kfleet [--json] [--notebooks-dir DIR] [--outputs-dir DIR] <command>
 
 account   list | add | add-oauth | login | switch | test | remove | import
 notebook  list | inspect <notebook>
-run       push <notebook> | list | status [job] | logs [job] | download [job]
-queue     add <notebook> [--after ID] [--on-failure] [--priority] | list | cancel <item> | clear
+run       push <notebook> [--param K=V] [--max-chains N] [--local-data DIR] | sweep <notebook> --grid K=V1,V2
+          | list | status [job] | logs [job] | download [job]
+queue     add <notebook> [--after ID] [--on-failure] [--priority] [--attach-outputs|--bridge]
+          | list | cancel <item> | clear
+dataset   sync <dir> [--slug OWNER/SLUG] | status <OWNER/SLUG>
+pipeline  validate <file> | run <file> | status [id] | list | cancel <id>
 worker    [--interval SECONDS] [--once] [--no-download] [--no-dispatch] | status
 serve     [--host] [--port] [--open] [--allow-host HOST] [--no-worker]
 doctor

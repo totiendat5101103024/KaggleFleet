@@ -35,9 +35,9 @@ from .models import utc_now_iso
 
 # Event types the notification system recognizes.
 NOTIFICATION_EVENTS = (
-    "COMPLETE", "DOWNLOADED", "ERROR", "CANCELLED", "QUEUE_EMPTY", "TOKEN_INVALID",
+    "COMPLETE", "DOWNLOADED", "ERROR", "CANCELLED", "QUEUE_EMPTY", "TOKEN_INVALID", "PIPELINE_DONE",
 )
-DEFAULT_EVENTS = ["COMPLETE", "ERROR", "CANCELLED"]
+DEFAULT_EVENTS = ["COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE"]
 CHANNELS = ("telegram", "webhook", "command")
 
 _TELEGRAM_LIMIT = 4000          # Telegram rejects messages over 4096 characters
@@ -45,7 +45,7 @@ _HTTP_TIMEOUT = 15
 _COMMAND_TIMEOUT = 120
 
 _ICONS = {"COMPLETE": "✅", "DOWNLOADED": "📥", "ERROR": "❌", "CANCELLED": "🚫",
-          "QUEUE_EMPTY": "📭", "TOKEN_INVALID": "🔑"}
+          "QUEUE_EMPTY": "📭", "TOKEN_INVALID": "🔑", "PIPELINE_DONE": "🏁"}
 
 # key=value / "key": "value" pairs whose name suggests a secret, long hex runs
 # (Kaggle API keys are 32 hex chars) and Telegram bot tokens.

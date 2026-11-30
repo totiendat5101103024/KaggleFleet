@@ -106,6 +106,7 @@ class RunOptions:
     timeout: int = 3600
     strip_outputs: bool = False
     force: bool = False
+    params: dict[str, Any] = field(default_factory=dict)   # injected into the staged notebook
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -130,6 +131,7 @@ class RunOptions:
             timeout=data.get("timeout", 3600),
             strip_outputs=data.get("strip_outputs", False),
             force=data.get("force", False),
+            params=dict(data.get("params") or {}),
         )
 
 
@@ -164,6 +166,8 @@ class JobRecord:
     auto_download: bool = False            # let `kfleet worker` / `kfleet serve` fetch outputs
     download_dir: str | None = None        # where outputs go when downloaded unattended
     queue_item_id: str | None = None       # set when the job was started from `kfleet queue`
+    params: dict[str, Any] = field(default_factory=dict)   # `--param` values injected into the notebook
+    chain_index: int | None = None         # chunk number of a `--max-chains` run (1-based)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -200,6 +204,8 @@ class JobRecord:
             auto_download=bool(data.get("auto_download", False)),
             download_dir=data.get("download_dir"),
             queue_item_id=data.get("queue_item_id"),
+            params=dict(data.get("params") or {}),
+            chain_index=data.get("chain_index"),
         )
 
 
@@ -234,6 +240,15 @@ class QueueItem:
     claimed_by: str | None = None
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str | None = None
+    # Phase 3: outputs from other accounts, chaining, sweeps and pipelines.
+    bridge_outputs: bool = False            # attach outputs from other accounts via a private dataset
+    group: str | None = None                # sweep or pipeline run id this item belongs to
+    stage: str | None = None                # pipeline stage id
+    chain_index: int = 1                    # this item's chunk number (1-based)
+    max_chains: int = 1                     # total chunks for a >12 h run
+    chain_parent: str | None = None         # item or job id of the previous chunk
+    chain_stop_file: str | None = None      # skip later chunks once a chunk writes this file
+    chain_stopped: bool = False             # SKIPPED because the chain finished early
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -257,4 +272,12 @@ class QueueItem:
             claimed_by=data.get("claimed_by"),
             created_at=data.get("created_at") or utc_now_iso(),
             updated_at=data.get("updated_at"),
+            bridge_outputs=bool(data.get("bridge_outputs", False)),
+            group=data.get("group"),
+            stage=data.get("stage"),
+            chain_index=int(data.get("chain_index", 1) or 1),
+            max_chains=int(data.get("max_chains", 1) or 1),
+            chain_parent=data.get("chain_parent"),
+            chain_stop_file=data.get("chain_stop_file"),
+            chain_stopped=bool(data.get("chain_stopped", False)),
         )

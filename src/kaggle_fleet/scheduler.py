@@ -18,15 +18,28 @@ Kaggle safety rules enforced by the dispatcher:
   twice.
 * An item is claimed (DISPATCHING) inside a storage transaction before it is
   pushed, so two processes can never push the same item.
+
+Phase 3 additions:
+
+* Chaining (`max_chains`): when chunk k of a long run is pushed, the queue
+  gets a PENDING item for chunk k+1 on the same account and slug that waits
+  for chunk k to finish and attaches chunk k's output as a kernel source. A
+  dependency on any chunk resolves to the end of its chain.
+* Output bridge (`bridge_outputs`): dependencies that ran on another account
+  are downloaded and uploaded as a private dataset owned by the account that
+  runs the item (see `datasets.py`), because kernel outputs are private.
+* `group` / `stage` tie items to a sweep or pipeline run.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import socket
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import config
@@ -56,6 +69,8 @@ TRANSIENT_PUSH_ERRORS = (
 RETRY_BASE_SECONDS = 120
 RETRY_MAX_SECONDS = 3600
 MAX_PUSH_ATTEMPTS = 8
+MAX_CHAINS = 20                 # chunks per chained run (12 h each)
+CHAIN_PARAM_KEYS = ("FLEET_CHAIN_INDEX", "FLEET_MAX_CHAINS", "FLEET_RESUME_DIR")
 
 _DONE = (JobStatus.COMPLETE, JobStatus.DOWNLOADED)
 _FAILED = (JobStatus.ERROR, JobStatus.CANCELLED)
@@ -83,6 +98,34 @@ def retry_delay(attempts: int) -> int:
 def is_transient_rejection(message: str | None) -> bool:
     text = (message or "").lower()
     return any(marker in text for marker in TRANSIENT_PUSH_ERRORS)
+
+
+def validate_stop_file(name: str | None) -> str | None:
+    """A file name relative to /kaggle/working (no absolute paths, no '..')."""
+    if name is None or not str(name).strip():
+        return None
+    name = str(name).strip()
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts or "\\" in name:
+        raise ValueError(f"--stop-file '{name}' must be a path relative to /kaggle/working.")
+    return str(path)
+
+
+def chain_params(params: dict[str, Any] | None, index: int, total: int, slug: str | None
+                 ) -> dict[str, Any]:
+    """Run parameters plus FLEET_CHAIN_INDEX / FLEET_MAX_CHAINS / FLEET_RESUME_DIR for chunk `index`."""
+    out = {k: v for k, v in (params or {}).items() if k not in CHAIN_PARAM_KEYS}
+    if total > 1:
+        out["FLEET_CHAIN_INDEX"] = index
+        out["FLEET_MAX_CHAINS"] = total
+        out["FLEET_RESUME_DIR"] = f"/kaggle/input/{slug}" if index > 1 and slug else None
+    return out
+
+
+def bridge_dataset_slug(job: JobRecord) -> str:
+    """Dataset slug that carries `job`'s outputs to another account."""
+    slug = re.sub(r"[^a-z0-9-]+", "-", f"kfleet-{job.username}-{job.kernel_slug}".lower())
+    return re.sub(r"-+", "-", slug)[:50].strip("-")
 
 
 class JobQueue:
@@ -160,7 +203,7 @@ class JobQueue:
 
     # -- adding and removing ---------------------------------------------------
 
-    def add(
+    def prepare(
         self,
         options: RunOptions,
         depends_on: list[str] | None = None,
@@ -168,15 +211,37 @@ class JobQueue:
         priority: int = 0,
         attach_outputs: bool = False,
         max_runtime: int | None = None,
+        bridge_outputs: bool = False,
+        group: str | None = None,
+        stage: str | None = None,
+        max_chains: int = 1,
+        chain_stop_file: str | None = None,
+        resolve_dependencies: bool = True,
     ) -> QueueItem:
         """
-        Validate and queue a run. The notebook and every dependency must
-        exist, an explicit account must be known, and the notebook-level
-        preflight checks must pass (account checks happen at dispatch time).
+        Validate a run and build its queue item without saving it. The
+        notebook and every dependency must exist, an explicit account must be
+        known, and the notebook-level preflight checks must pass (account
+        checks happen at dispatch time). With `resolve_dependencies=False`,
+        `depends_on` must already hold item or job ids (used for pipelines).
         Raises ValueError / PreflightError / FileNotFoundError.
         """
         if on_failure not in ON_FAILURE_CHOICES:
             raise ValueError(f"on_failure must be one of {', '.join(ON_FAILURE_CHOICES)}.")
+        max_chains = 1 if max_chains is None else int(max_chains)
+        if not 1 <= max_chains <= MAX_CHAINS:
+            raise ValueError(f"--max-chains must be between 1 and {MAX_CHAINS}.")
+        chain_stop_file = validate_stop_file(chain_stop_file)
+        if chain_stop_file and max_chains < 2:
+            raise ValueError("--stop-file only applies to chained runs (--max-chains 2 or more).")
+        if chain_stop_file and not options.auto_download:
+            raise ValueError("--stop-file needs outputs downloaded (drop --no-download): the worker "
+                             "looks for the file in the downloaded outputs of each chunk.")
+        if bridge_outputs:
+            attach_outputs = True
+        if any(k in CHAIN_PARAM_KEYS for k in (options.params or {})):
+            raise ValueError(f"{', '.join(CHAIN_PARAM_KEYS)} are set by KaggleFleet for chained runs.")
+
         nb_info, nb_data = self.runner.notebook_manager.inspect_notebook(options.notebook)
         checks = self.runner.preflight_check(options, account=None, nb_data=nb_data)
         if any(c["level"] == "error" for c in checks):
@@ -201,6 +266,9 @@ class JobQueue:
             ref = ref.strip()
             if not ref:
                 continue
+            if not resolve_dependencies:
+                deps.append(ref)
+                continue
             target = self.get(ref)
             if target is not None:
                 deps.append(target.id)
@@ -213,7 +281,7 @@ class JobQueue:
             raise ValueError("--attach-outputs needs at least one --after dependency.")
 
         slug = (opts.slug or nb_info.slug)[:12]
-        item = QueueItem(
+        return QueueItem(
             id=f"q_{time.strftime('%Y%m%d_%H%M%S')}_{slug}_{uuid.uuid4().hex[:4]}",
             options=opts.to_dict(),
             depends_on=list(dict.fromkeys(deps)),
@@ -221,8 +289,78 @@ class JobQueue:
             priority=int(priority or 0),
             attach_outputs=attach_outputs,
             max_runtime=int(max_runtime) if max_runtime else None,
+            bridge_outputs=bool(bridge_outputs),
+            group=group,
+            stage=stage,
+            max_chains=max_chains,
+            chain_stop_file=chain_stop_file,
         )
+
+    def add(self, options: RunOptions, **kwargs: Any) -> QueueItem:
+        """Validate and queue a run (see `prepare` for the arguments)."""
+        item = self.prepare(options, **kwargs)
         self._update(item)
+        return item
+
+    def add_many(self, items: list[QueueItem]) -> None:
+        """Save several prepared items in one transaction (all or nothing)."""
+        with self.storage.transaction():
+            existing = self._load()
+            now = utc_now_iso()
+            for item in items:
+                item.updated_at = now
+            self._save_all(existing + items)
+
+    def group_items(self, group: str) -> list[QueueItem]:
+        return [i for i in self.list() if i.group == group]
+
+    def queue_next_chunk(
+        self,
+        parent_ref: str,
+        options: RunOptions,
+        job: JobRecord,
+        chain_index: int,
+        max_chains: int,
+        chain_stop_file: str | None = None,
+        max_runtime: int | None = None,
+        priority: int = 0,
+        group: str | None = None,
+        stage: str | None = None,
+    ) -> QueueItem | None:
+        """
+        Queue chunk `chain_index` of a chained run, after `parent_ref` (the
+        previous chunk's item or job id). It runs on the same account and slug
+        with the previous chunk's output attached. Idempotent.
+        """
+        if chain_index > max_chains:
+            return None
+        with self.storage.transaction():
+            for existing in self._load():
+                if existing.chain_parent == parent_ref:
+                    return existing
+            opts = RunOptions.from_dict(options.to_dict())
+            opts.account_id = job.account_id
+            opts.slug = job.kernel_slug
+            opts.title = job.title
+            opts.watch = False
+            opts.kernel_sources = list(dict.fromkeys(list(opts.kernel_sources) + [job.kernel_id]))
+            opts.params = {k: v for k, v in (opts.params or {}).items() if k not in CHAIN_PARAM_KEYS}
+            item = QueueItem(
+                id=f"q_{time.strftime('%Y%m%d_%H%M%S')}_{job.kernel_slug[:9]}-c{chain_index}"
+                   f"_{uuid.uuid4().hex[:4]}",
+                options=opts.to_dict(),
+                depends_on=[parent_ref],
+                on_failure="stop",
+                priority=priority,
+                max_runtime=max_runtime,
+                group=group,
+                stage=stage,
+                chain_index=chain_index,
+                max_chains=max_chains,
+                chain_parent=parent_ref,
+                chain_stop_file=chain_stop_file,
+            )
+            self._update(item)
         return item
 
     def cancel(self, item_id: str) -> QueueItem:
@@ -250,9 +388,15 @@ class JobQueue:
         """
         with self.storage.transaction():
             items = self._load()
+            # Finished items that open items still depend on stay, or those
+            # dependencies could no longer be resolved.
+            needed = {ref for i in items if i.state in QueueState.OPEN
+                      for ref in i.depends_on + ([i.chain_parent] if i.chain_parent else [])}
+            if pending:
+                needed = set()
             keep, removed, cancelled = [], 0, 0
             for item in items:
-                if item.state == QueueState.DISPATCHING:
+                if item.state == QueueState.DISPATCHING or item.id in needed:
                     keep.append(item)
                 elif item.state == QueueState.PENDING:
                     if pending:
@@ -266,8 +410,26 @@ class JobQueue:
 
     # -- dependency resolution ---------------------------------------------------
 
-    def _dep_state(self, ref: str, items: dict[str, QueueItem]) -> tuple[str, JobRecord | None, str]:
-        """('done' | 'waiting' | 'failed', job, reason) for one dependency."""
+    def _dep_state(self, ref: str, items: dict[str, QueueItem], follow_chain: bool = True,
+                   _seen: frozenset[str] = frozenset()) -> tuple[str, JobRecord | None, str]:
+        """
+        ('done' | 'waiting' | 'failed', job, reason) for one dependency. A
+        finished chunk of a chained run is only 'done' once its last chunk
+        is, unless `follow_chain` is off (a chunk waiting for its parent).
+        """
+        state, job, reason = self._direct_dep_state(ref, items)
+        if state != "done" or not follow_chain or ref in _seen:
+            return state, job, reason
+        keys = {ref} | ({job.id} if job else set())
+        for nxt in items.values():
+            if nxt.chain_parent in keys:
+                if nxt.chain_stopped or nxt.state == QueueState.CANCELLED:
+                    break                            # chain ended early: this chunk is the last
+                return self._dep_state(nxt.id, items, True, _seen | {ref})
+        return state, job, reason
+
+    def _direct_dep_state(self, ref: str, items: dict[str, QueueItem]
+                          ) -> tuple[str, JobRecord | None, str]:
         if ref in items:
             dep = items[ref]
             if dep.state in QueueState.OPEN:
@@ -292,7 +454,7 @@ class JobQueue:
         waiting: list[str] = []
         failed: list[str] = []
         for ref in item.depends_on:
-            state, job, reason = self._dep_state(ref, items)
+            state, job, reason = self._dep_state(ref, items, follow_chain=ref != item.chain_parent)
             if state == "waiting":
                 waiting.append(reason)
             elif state == "failed":
@@ -333,7 +495,28 @@ class JobQueue:
             item.claimed_by = None
             self._update(item)
             fixed.append(item.id)
+        self._ensure_chain_successors()
         return fixed
+
+    def _ensure_chain_successors(self) -> None:
+        """Queue the next chunk of chained items whose worker stopped right after pushing them."""
+        items = self._load()
+        parents = {i.chain_parent for i in items if i.chain_parent}
+        for item in items:
+            if (item.state != QueueState.DISPATCHED or not item.job_id
+                    or item.chain_index >= item.max_chains or item.id in parents):
+                continue
+            job = self.runner.get_job(item.job_id)
+            if job is None:
+                continue
+            options = RunOptions.from_dict(item.options)
+            # The sources the chunk was actually pushed with (attached outputs included).
+            options.kernel_sources = list(job.kernel_sources)
+            options.dataset_sources = list(job.dataset_sources)
+            options.params = dict(job.params)
+            self.queue_next_chunk(item.id, options, job,
+                                  item.chain_index + 1, item.max_chains, item.chain_stop_file,
+                                  item.max_runtime, item.priority, item.group, item.stage)
 
     def _claim(self, item_id: str) -> QueueItem | None:
         with self.storage.transaction():
@@ -380,25 +563,35 @@ class JobQueue:
         except Exception:
             pass
 
+    def _session_free(self, account: Any, options: RunOptions) -> bool:
+        usage = self.runner.gpu_usage_by_account().get(account.id, empty_usage())
+        return not (run_kind(options) and usage["active_jobs"] >= config.MAX_ACCELERATOR_SESSIONS)
+
     def _pick_account(self, item: QueueItem, options: RunOptions, dep_jobs: list[JobRecord]
                       ) -> tuple[Any, str | None, bool]:
         """(account or None, reason to wait or fail, is_permanent_failure)."""
         mgr = self.runner.account_manager
         requested = options.account_id
-        if item.attach_outputs and dep_jobs:
-            owners = {j.account_id for j in dep_jobs}
+        owners = {j.account_id for j in dep_jobs}
+        if item.attach_outputs and dep_jobs and not item.bridge_outputs:
             if len(owners) > 1:
                 return None, ("--attach-outputs needs every dependency on one account; they ran on "
-                              + ", ".join(sorted({j.username for j in dep_jobs})) + "."), True
+                              + ", ".join(sorted({j.username for j in dep_jobs}))
+                              + ". Add --bridge to copy outputs across accounts."), True
             owner = mgr.get_account(owners.pop())
             if owner is None:
                 return None, "The dependency's account no longer exists.", True
             if requested and requested != "auto" and requested != owner.id:
                 return None, (f"--attach-outputs: the dependency ran on '{owner.username}', but this run "
                               "asks for another account. Kaggle kernels are private, so outputs can "
-                              "only be attached on the same account."), True
+                              "only be attached on the same account (or use --bridge)."), True
             account = owner
         elif requested == "auto":
+            if item.attach_outputs and len(owners) == 1:
+                # Prefer the dependencies' account: no upload needed.
+                owner = mgr.get_account(next(iter(owners)))
+                if owner is not None and owner.status == "valid" and self._session_free(owner, options):
+                    return owner, None, False
             try:
                 return self.runner.select_best_account(options), None, False
             except ValueError as e:
@@ -408,8 +601,8 @@ class JobQueue:
             if account is None:
                 return None, (f"Account '{requested}' no longer exists." if requested
                               else "No active account."), True
-        usage = self.runner.gpu_usage_by_account().get(account.id, empty_usage())
-        if run_kind(options) and usage["active_jobs"] >= config.MAX_ACCELERATOR_SESSIONS:
+        if not self._session_free(account, options):
+            usage = self.runner.gpu_usage_by_account().get(account.id, empty_usage())
             return None, (f"Waiting for a free session on '{account.username}' "
                           f"({usage['active_jobs']} active)."), False
         return account, None, False
@@ -436,6 +629,14 @@ class JobQueue:
             if state == "waiting":
                 self._wait(item, reason)
                 continue
+            if item.chain_parent and item.chain_stop_file:
+                verdict = self._check_stop_file(item, dep_jobs)
+                if verdict == "wait":
+                    continue
+                if verdict == "stop":
+                    events.append({"item_id": item.id, "event": "chain_finished",
+                                   "reason": item.last_error})
+                    continue
 
             options = RunOptions.from_dict(item.options)
             account, reason, permanent = self._pick_account(item, options, dep_jobs)
@@ -449,6 +650,42 @@ class JobQueue:
             events.append(self._push(item, options, account, dep_jobs, now))
         return events
 
+    def _check_stop_file(self, item: QueueItem, dep_jobs: list[JobRecord]) -> str:
+        """'go', 'wait' (outputs not downloaded yet) or 'stop' (the previous chunk wrote the stop file)."""
+        prev = next((j for j in dep_jobs if j.queue_item_id == item.chain_parent
+                     or j.id == item.chain_parent), dep_jobs[0] if dep_jobs else None)
+        if prev is None:
+            return "go"
+        if not prev.output_dir:
+            if prev.auto_download:
+                self._wait(item, f"Waiting for the outputs of {prev.id} to download "
+                                 f"(to look for {item.chain_stop_file}).")
+                return "wait"
+            return "go"
+        if not (Path(prev.output_dir) / item.chain_stop_file).exists():
+            return "go"
+        item.state, item.chain_stopped = QueueState.SKIPPED, True
+        item.last_error = (f"Chunk {item.chain_index - 1} ({prev.id}) wrote {item.chain_stop_file}; "
+                           "the chain finished early.")
+        self._update_if_pending(item)
+        return "stop"
+
+    def _bridge(self, jobs: list[JobRecord], account: Any) -> list[str]:
+        """Upload each job's outputs as a private dataset of `account`. Returns dataset refs."""
+        from .datasets import DatasetManager
+
+        datasets = DatasetManager(self.runner)
+        refs = []
+        for job in jobs:
+            out = job.output_dir
+            if not out or not Path(out).is_dir():
+                out = self.runner.download_outputs(job.id, output_dir=job.download_dir)
+            ref = f"{account.username}/{bridge_dataset_slug(job)}"
+            datasets.sync(out, ref, account, title=f"KaggleFleet outputs {job.kernel_slug}",
+                          message=f"Outputs of {job.kernel_id} ({job.id})")
+            refs.append(ref)
+        return refs
+
     def _push(self, item: QueueItem, options: RunOptions, account: Any,
               dep_jobs: list[JobRecord], now: datetime) -> dict[str, Any]:
         claimed = self._claim(item.id)
@@ -458,11 +695,34 @@ class JobQueue:
         auto = options.account_id == "auto"
         options.account_id = account.id
         if item.attach_outputs:
-            sources = list(options.kernel_sources) + [j.kernel_id for j in dep_jobs]
+            same = [j for j in dep_jobs if j.account_id == account.id]
+            other = [j for j in dep_jobs if j.account_id != account.id]
+            sources = list(options.kernel_sources) + [j.kernel_id for j in same]
             options.kernel_sources = list(dict.fromkeys(sources))
+            if other:
+                try:
+                    refs = self._bridge(other, account)
+                except Exception as e:
+                    # Nothing was pushed, so trying again later is safe.
+                    item.attempts += 1
+                    reason = f"Could not copy outputs to '{account.username}' as a dataset: {e}"
+                    if item.attempts >= MAX_PUSH_ATTEMPTS:
+                        self._fail(item, reason)
+                        return {"item_id": item.id, "event": "failed", "reason": reason}
+                    delay = retry_delay(item.attempts)
+                    item.state, item.claimed_by, item.last_error = QueueState.PENDING, None, reason
+                    item.next_attempt_at = (now + timedelta(seconds=delay)).isoformat()
+                    self._update(item)
+                    return {"item_id": item.id, "event": "retry", "retry_in_seconds": delay,
+                            "reason": reason}
+                options.dataset_sources = list(dict.fromkeys(list(options.dataset_sources) + refs))
+        if item.max_chains > 1:
+            slug = options.slug or self.runner.notebook_manager.derive_slug(options.notebook)
+            options.params = chain_params(options.params, item.chain_index, item.max_chains, slug)
 
         try:
-            job = self.runner.submit_job(options, queue_item_id=item.id)
+            job = self.runner.submit_job(options, queue_item_id=item.id,
+                                         chain_index=item.chain_index if item.max_chains > 1 else None)
         except PreflightError as e:
             codes = {c["code"] for c in e.checks if c["level"] == "error"}
             if codes and codes <= {"quota_exhausted", "account_busy"}:
@@ -490,8 +750,17 @@ class JobQueue:
             item.state, item.claimed_by, item.last_error = QueueState.DISPATCHED, None, None
             item.next_attempt_at = None
             self._update(item)
-            return {"item_id": item.id, "event": "dispatched", "job_id": job.id,
-                    "username": job.username}
+            event = {"item_id": item.id, "event": "dispatched", "job_id": job.id,
+                     "username": job.username}
+            if item.chain_index < item.max_chains:
+                try:
+                    nxt = self.queue_next_chunk(item.id, options, job, item.chain_index + 1,
+                                                item.max_chains, item.chain_stop_file,
+                                                item.max_runtime, item.priority, item.group, item.stage)
+                    event["next_chunk"] = nxt.id if nxt else None
+                except Exception as e:           # recover() retries on the next worker start
+                    event["next_chunk_error"] = str(e)
+            return event
 
         item.attempts += 1
         message = job.error_message or "push failed"
