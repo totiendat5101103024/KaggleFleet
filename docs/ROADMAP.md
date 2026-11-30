@@ -178,6 +178,10 @@ These two items turn KaggleFleet from a single-run launcher into an unattended e
 
 ## Phase 5: Portability & Agent Ecosystem
 
+> **Status: implemented** (see `CHANGELOG.md`, *Unreleased*). `openssl enc` cannot use AES-GCM, so bundles
+> use AES-256-CBC with PBKDF2 plus an HMAC-SHA256 (encrypt-then-MAC) instead. Also added: `kfleet run stop`,
+> which deletes the kernel on Kaggle because Kaggle has no public cancel call.
+
 ### 14. Account Export & Encrypted Migration Bundles (`kfleet account export`)
 - **Feasibility:** Medium (requires careful security design).
 - **Why later:** Mostly needed when migrating an existing team machine to a new host rather than during day-to-day training.

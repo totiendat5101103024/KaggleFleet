@@ -19,6 +19,8 @@ from .notebook_manager import NotebookManager
 from .storage import StorageEngine
 
 _FINISHED = (JobStatus.COMPLETE, JobStatus.DOWNLOADED, JobStatus.ERROR, JobStatus.CANCELLED)
+# Runs `stop_job` may end: the ones live on Kaggle.
+STOPPABLE = (JobStatus.QUEUED, JobStatus.RUNNING)
 _LOG_TIME = re.compile(r'"time"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
 _QUOTA_NOTE = re.compile(r"(\d+(?:\.\d+)?)\s*h", re.IGNORECASE)
 # `kaggle kernels status` prints: <user>/<slug> has status "KernelWorkerStatus.RUNNING"
@@ -454,7 +456,13 @@ class KaggleRunner:
             updated = False
             for idx, item in enumerate(jobs_list):
                 if item.get("id") == job.id:
-                    jobs_list[idx] = job.to_dict()
+                    record = job.to_dict()
+                    if item.get("stopped_at") and not job.stopped_at:
+                        # `run stop` deleted the kernel while this copy was being
+                        # polled; a stale RUNNING must not bring the job back.
+                        for key in ("status", "stopped_at", "completed_at", "error_message"):
+                            record[key] = item.get(key)
+                    jobs_list[idx] = record
                     updated = True
                     break
             if not updated:
@@ -717,6 +725,105 @@ class KaggleRunner:
         else:
             err = proc.stderr or proc.stdout
             raise RuntimeError(f"Failed to download outputs: {err}")
+
+    def stop_job(self, job_id: str, save_outputs: bool = True,
+                 save_dir: str | Path | None = None) -> dict[str, Any]:
+        """
+        Stop a QUEUED/RUNNING run by deleting its kernel on Kaggle.
+
+        Kaggle has no public "cancel run" call (`kaggle kernels` has no cancel
+        command, and the SDK's cancel-session call needs a session id that no
+        endpoint returns), so deleting the kernel is the only way to end the
+        session from here. That also deletes the kernel's earlier versions and
+        their outputs on Kaggle. With `save_outputs`, whatever output Kaggle still
+        serves for the kernel is downloaded first, best effort (a running session's
+        own files only exist once it ends, so this is usually an earlier version's).
+
+        Returns {"stopped", "job", "kernel_deleted", "saved_outputs", "warnings"}.
+        `stopped` is False, and nothing is deleted, when Kaggle reports that the run
+        already ended. Raises ValueError for jobs that can't be stopped and
+        RuntimeError when Kaggle refuses the delete (the job is then unchanged).
+        """
+        job = self.get_job(job_id)
+        if not job:
+            raise ValueError(f"Job '{job_id}' not found")
+        if job.status not in STOPPABLE:
+            raise ValueError(f"Job {job.id} is {job.status}; only QUEUED or RUNNING runs can be "
+                             "stopped.")
+        if self._superseded(job):
+            raise ValueError(f"{job.kernel_id} was pushed again after job {job.id}, so the session "
+                             "on Kaggle belongs to the newer job. Stop that one instead.")
+        account = self.account_manager.get_account(job.account_id)
+        if not account:
+            raise ValueError(f"Account '{job.account_id}' for job not found")
+
+        # The run may have ended since the last poll; deleting it then would only
+        # destroy finished outputs.
+        job = self.check_status(job.id)
+        if job.status not in STOPPABLE:
+            return {"stopped": False, "job": job.to_dict(), "kernel_deleted": None,
+                    "saved_outputs": None,
+                    "warnings": [f"The run already ended on Kaggle ({job.status}); "
+                                 "nothing was deleted."]}
+
+        warnings: list[str] = []
+        saved = self._save_before_stop(job, account, save_dir) if save_outputs else None
+        lost = [j.id for j in self.list_jobs(limit=100_000)
+                if j.kernel_id == job.kernel_id and j.id != job.id and j.status == JobStatus.COMPLETE]
+        if lost:
+            warnings.append("Outputs of earlier runs of this kernel that were never downloaded are "
+                            "gone from Kaggle: " + ", ".join(lost))
+
+        try:
+            proc = self.account_manager.run_kaggle(
+                account, ["kernels", "delete", job.kernel_id, "-y"], timeout=120)
+        except Exception as e:
+            raise RuntimeError(f"Could not run `kaggle kernels delete`: {e}") from e
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        if proc.returncode != 0 or ("error" in out.lower() and "deleted" not in out.lower()):
+            raise RuntimeError(f"Kaggle did not delete {job.kernel_id}, so the run is still going: "
+                               f"{out[:500] or 'no output'}")
+
+        now = utc_now_iso()
+        with self._lock, self.storage.transaction():
+            job = self.get_job(job.id) or job
+            job.status = JobStatus.CANCELLED
+            job.stopped_at = now
+            job.completed_at = job.completed_at or now
+            job.error_message = (f"Stopped with `kfleet run stop`: kernel {job.kernel_id} was "
+                                 "deleted on Kaggle.")
+            self.save_job(job)
+        self._notify("CANCELLED", job, f"Kernel {job.kernel_id} was stopped (kernel deleted).")
+        return {"stopped": True, "job": job.to_dict(), "kernel_deleted": job.kernel_id,
+                "saved_outputs": saved, "warnings": warnings}
+
+    def _save_before_stop(self, job: JobRecord, account: Account,
+                          save_dir: str | Path | None) -> dict[str, Any]:
+        """Best-effort `kernels output` into a fresh folder before the kernel is deleted."""
+        target = Path(save_dir or self.outputs_dir / job.kernel_slug / f"before-stop-{job.id}")
+        target = target.resolve()
+        result: dict[str, Any] = {"output_dir": None, "files": [], "message": ""}
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            proc = self.account_manager.run_kaggle(
+                account, ["kernels", "output", job.kernel_id, "-p", str(target), "-o"], timeout=600)
+            files = sorted(str(p.relative_to(target)) for p in target.rglob("*") if p.is_file())
+        except Exception as e:
+            proc, files = None, []
+            result["message"] = f"Could not download outputs: {e}"
+        if files:
+            result.update(output_dir=str(target), files=files,
+                          message=f"Saved {len(files)} file(s) Kaggle still had for this kernel.")
+        else:
+            try:
+                target.rmdir()
+            except OSError:
+                pass
+            if not result["message"]:
+                detail = ((proc.stderr or proc.stdout or "").strip()[:200] if proc else "")
+                result["message"] = ("Kaggle had no output files for this kernel yet."
+                                     + (f" ({detail})" if detail and proc.returncode != 0 else ""))
+        return result
 
     def run_job_sync(
         self,

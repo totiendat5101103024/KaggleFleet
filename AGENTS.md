@@ -33,6 +33,11 @@ To give an agent in *your* research repo this guidance, add a line like this to 
    watchdog settings (`kfleet notify ...`, `kfleet watchdog config`) unless asked, and use `--send`
    (`report run --send`, `watchdog digest --send`) only when the user wants a message sent.
 7. Each account belongs to a real person. Do not suggest creating extra Kaggle accounts to get more quota.
+8. **Stop a run only when the user asks you to stop that run.** `kfleet run stop <job> --yes` deletes the
+   kernel on Kaggle (Kaggle has no cancel call), including its earlier versions and their outputs. Never
+   stop a run to "retry" it or to free a session for another run without asking.
+9. Never run `kfleet account export --include-secrets` or `kfleet account restore`. They handle
+   credentials and are for humans. `kfleet account export --json` (no secrets) is fine.
 
 ### Workflow
 
@@ -55,6 +60,9 @@ kfleet run download <job_id> --json   # returns output_dir and the list of files
 
 # On ERROR, read the logs to diagnose the problem before touching the notebook.
 kfleet run logs <job_id> --json
+
+# Only when the user asks to stop a run: deletes the kernel on Kaggle (see rule 8).
+kfleet run stop <job_id> --yes --json   # stopped, job (CANCELLED), saved_outputs, cancelled_chunks
 
 # Quota and outcome summary for the team.
 kfleet report usage --json
@@ -154,6 +162,15 @@ kfleet run push train.ipynb --local-data ./data --json
   `kfleet watchdog --json` shows the last check per account. `kfleet watchdog check --json` probes now
   (read-only calls; `result` is `valid`, `invalid` or `unknown`, and `unknown` never changes a status).
 
+### MCP server
+
+If your client supports the Model Context Protocol, `kfleet mcp` serves the same commands as tools over
+stdio (`list_accounts`, `list_notebooks`, `push_notebook`, `queue_job`, `list_queue`, `run_status`,
+`run_logs`, `download_outputs`, `stop_run`, `run_report`, `compare_runs`, `usage_report`, `worker_status`,
+`doctor`, and a few more). Tool results are the `--json` documents described here. The rules above apply
+unchanged: `push_notebook` and `queue_job` use quota, and `stop_run` needs `confirm: true` and the user's
+go-ahead.
+
 ### Job status values
 
 | Status | Meaning | Next step |
@@ -162,7 +179,7 @@ kfleet run push train.ipynb --local-data ./data --json
 | `COMPLETE` | Finished successfully | `run download` |
 | `DOWNLOADED` | Outputs are on disk (`job.output_dir`) | Done |
 | `ERROR` | The push was rejected or the kernel failed. See `job.error_message`. | `run logs`, then fix and ask before pushing again |
-| `CANCELLED` | Stopped on kaggle.com | Ask the user |
+| `CANCELLED` | Stopped on kaggle.com, or with `run stop` (`job.stopped_at` set) | Ask the user |
 
 **Preflight.** `run push` checks the notebook and account before it pushes anything. If a check fails it
 exits 1 with `{"success": false, "error": "...", "preflight": [{"level", "code", "message"}]}` and no
@@ -239,5 +256,13 @@ Use a different account or wait. Don't loop.
   notebooks, which are untrusted: escape all of it, embed images only as `data:` URIs in `<img>`, refuse
   symlinks and paths outside the output folder (`resolve_inside`), and only serve folders inside
   `runner.outputs_dir`. HTML reports go out with a `sandbox` CSP.
+- `KaggleRunner.stop_job`: check the status before deleting (never delete a kernel whose run has ended),
+  refuse a job whose slug was pushed again since, and leave the job unchanged when the delete fails.
+  `save_job` must keep a stopped job stopped against stale copies saved by a concurrent poll.
+- `account_bundle.py` / `account restore`: credentials never go to stdout, argv or disk unencrypted; the
+  HMAC is verified before decrypting; restored account ids must be plain names (they become directory
+  names under `envs/`). Never expose export or restore in the web panel, `/api/*` or the MCP server.
+- `mcp_server.py`: stdout carries protocol frames only (`serve_stdio` moves fds 0/1 aside); tools run the
+  `--json` CLI and must not include sign-in, account changes, credential export or settings.
 - `watchdog.py` must only mark an account `invalid` when Kaggle rejected its credentials, never on a
   network error or rate limit, and must alert once per transition.

@@ -980,6 +980,23 @@ class ApiDispatcher:
                 return 405, {"error": "Method Not Allowed"}
             return self._run_report(job_id, query.get("format", ["json"])[0])
 
+        # POST /api/runs/:id/stop  {"confirm": true, "save_outputs": true}
+        if len(sub_path) == 2 and sub_path[1] == "stop":
+            if method != "POST":
+                return 405, {"error": "Method Not Allowed"}
+            if body.get("confirm") is not True:
+                return 400, {"error": "Stopping deletes the kernel on Kaggle (with its earlier "
+                                      "versions and their outputs). Send \"confirm\": true."}
+            from ..scheduler import stop_run
+            if not self.runner.get_job(job_id):
+                return 404, {"error": f"Job '{job_id}' not found"}
+            try:
+                result = stop_run(self.runner, job_id,
+                                  save_outputs=body.get("save_outputs", True) is not False)
+            except RuntimeError as e:
+                return 502, {"error": str(e)}
+            return 200, {"success": True, **result}
+
         # POST /api/runs/:id/download
         if len(sub_path) == 2 and sub_path[1] == "download":
             if method != "POST":

@@ -298,6 +298,125 @@ def cmd_account_import(args: argparse.Namespace, mgr: AccountManager) -> int:
     return 0
 
 
+def _bundle_passphrase(args: argparse.Namespace, confirm: bool) -> str:
+    """Passphrase from --passphrase-file, $KAGGLE_FLEET_BUNDLE_PASSPHRASE, or a hidden prompt."""
+    import getpass
+
+    from .account_bundle import PASSPHRASE_ENV, BundleError, check_passphrase
+
+    if args.passphrase_file:
+        try:
+            with open(args.passphrase_file, encoding="utf-8") as f:
+                phrase = f.readline().rstrip("\r\n")
+        except OSError as e:
+            raise BundleError(f"Could not read the passphrase file: {e.strerror or e}") from e
+    elif os.environ.get(PASSPHRASE_ENV):
+        phrase = os.environ[PASSPHRASE_ENV]
+    else:
+        if not sys.stdin.isatty():
+            raise BundleError(f"No passphrase: use --passphrase-file or ${PASSPHRASE_ENV} "
+                              "when there is no terminal.")
+        try:
+            phrase = getpass.getpass("Bundle passphrase: ")
+            if confirm and getpass.getpass("Repeat the passphrase: ") != phrase:
+                raise BundleError("The passphrases did not match.")
+        except (EOFError, OSError) as e:
+            raise BundleError(f"No passphrase: use --passphrase-file or ${PASSPHRASE_ENV} "
+                              "when there is no terminal.") from e
+    if confirm:
+        check_passphrase(phrase)
+    return phrase
+
+
+def cmd_account_export(args: argparse.Namespace, mgr: AccountManager) -> int:
+    from .account_bundle import (BundleError, bundle_payload, encrypt_bundle, export_metadata,
+                                 metadata_csv, write_bundle)
+
+    if args.include_secrets:
+        if args.format:
+            return fail(args, "", "--format applies to the metadata export, not to --include-secrets.")
+        if not args.output or args.output == "-":
+            return fail(args, "", "--include-secrets needs -o FILE; credentials are never printed.")
+        try:
+            payload = bundle_payload(mgr, args.only)
+            blob = encrypt_bundle(payload, _bundle_passphrase(args, confirm=True))
+            path = write_bundle(args.output, blob, overwrite=args.overwrite)
+        except BundleError as e:
+            return fail(args, "Export failed", e)
+        usernames = [a["username"] for a in payload["accounts"]]
+        del payload, blob
+        if args.json:
+            return emit({"success": True, "path": str(path), "encrypted": True,
+                         "accounts": usernames})
+        print(f"{Style.GREEN}[+] Encrypted bundle with {len(usernames)} account(s) written to "
+              f"{path}{Style.RESET} (mode 0600)")
+        print(f"{Style.DIM}Restore it on the new machine with `kfleet account restore {path.name}`. "
+              "OAuth tokens keep refreshing here, so an old bundle can go stale; sign in again "
+              f"if a restored account fails `kfleet account test`.{Style.RESET}")
+        return 0
+
+    doc = export_metadata(mgr)
+    if args.only:
+        wanted = {u.lower() for u in args.only}
+        doc["accounts"] = [a for a in doc["accounts"]
+                           if a["username"].lower() in wanted or a["id"] in args.only]
+    fmt = args.format or "json"
+    text = metadata_csv(doc) if fmt == "csv" else json.dumps(doc, indent=2) + "\n"
+    if args.output and args.output != "-":
+        out = Path(args.output).expanduser()
+        try:
+            out.write_text(text, encoding="utf-8")
+        except OSError as e:
+            return fail(args, "Export failed", e.strerror or e)
+        if args.json:
+            return emit({"success": True, "path": str(out.resolve()), "format": fmt,
+                         "encrypted": False, "accounts": [a["username"] for a in doc["accounts"]]})
+        print(f"{Style.GREEN}[+] Account inventory ({len(doc['accounts'])} account(s), no "
+              f"credentials) written to {out}{Style.RESET}")
+        return 0
+    if args.json and fmt == "json":
+        return emit(doc)
+    if args.json:
+        return emit({"format": fmt, "content": text})
+    sys.stdout.write(text)
+    return 0
+
+
+def cmd_account_restore(args: argparse.Namespace, mgr: AccountManager) -> int:
+    from .account_bundle import BundleError, decrypt_bundle, read_bundle_file, restore_records
+
+    try:
+        blob = read_bundle_file(args.file)
+        payload = decrypt_bundle(blob, _bundle_passphrase(args, confirm=False))
+        records = restore_records(payload)
+        result = mgr.restore_accounts(records, overwrite=args.overwrite,
+                                      active_id=payload.get("active_account_id"))
+    except BundleError as e:
+        return fail(args, "Restore failed", e)
+    del payload, records
+
+    tested: dict[str, Any] = {}
+    if args.test:
+        for name in result["added"] + result["replaced"]:
+            ok, msg = mgr.test_account(name)
+            tested[name] = {"valid": ok, "message": msg}
+    if args.json:
+        return emit({"success": True, **result, **({"tested": tested} if args.test else {})})
+    for key, label, color in (("added", "Added", Style.GREEN), ("replaced", "Replaced credentials of",
+                                                                  Style.GREEN),
+                              ("skipped", "Skipped (already here; --overwrite replaces)", Style.YELLOW)):
+        if result[key]:
+            print(f"{color}[{'+' if key != 'skipped' else '-'}] {label}:{Style.RESET} "
+                  f"{', '.join(result[key])}")
+    for name, t in tested.items():
+        print(f"{Style.GREEN if t['valid'] else Style.RED}[{'PASS' if t['valid'] else 'FAIL'}] "
+              f"{name}: {t['message']}{Style.RESET}")
+    if (result["added"] or result["replaced"]) and not args.test:
+        print(f"{Style.DIM}Restored accounts are 'untested' until checked: run "
+              f"`kfleet account test <username>` (or restore with --test).{Style.RESET}")
+    return 0
+
+
 # -------------------------------------------------------------------------
 # Notebook Subcommands
 # -------------------------------------------------------------------------
@@ -637,6 +756,48 @@ def cmd_run_download(args: argparse.Namespace, runner: KaggleRunner) -> int:
         files = sorted(str(p.relative_to(out_dir)) for p in Path(out_dir).rglob("*") if p.is_file())
         return emit({"success": True, "job_id": job_id, "output_dir": out_dir, "files": files})
     print(f"{Style.GREEN}[+] Artifacts downloaded to:{Style.RESET} {out_dir}")
+    return 0
+
+
+def cmd_run_stop(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .scheduler import stop_run
+
+    job = runner.get_job(args.job)
+    if not job:
+        return fail(args, "", f"Job '{args.job}' not found in local history.")
+    if not args.yes:
+        if args.json or not sys.stdin.isatty():
+            return fail(args, "", "Stopping deletes the kernel on Kaggle (with its earlier versions "
+                                  "and their outputs). Pass --yes to confirm.")
+        print(f"{Style.YELLOW}Kaggle has no cancel command, so this deletes the kernel "
+              f"{job.kernel_id} on Kaggle,{Style.RESET}")
+        print(f"{Style.YELLOW}including its earlier versions and their outputs.{Style.RESET}")
+        try:
+            answer = input(f"Type the kernel slug ({job.kernel_slug}) to stop it: ").strip()
+        except EOFError:
+            answer = ""
+        if answer != job.kernel_slug:
+            print("Not stopped.")
+            return 1
+    try:
+        result = stop_run(runner, job.id, save_outputs=args.save_outputs, save_dir=args.path)
+    except (ValueError, RuntimeError) as e:
+        return fail(args, "Stop failed", e)
+    if args.json:
+        return emit({"success": True, **result})
+    if not result["stopped"]:
+        print(f"{Style.YELLOW}[*] {result['warnings'][0]}{Style.RESET}")
+        return 0
+    print(f"{Style.GREEN}[+] Stopped {job.id}:{Style.RESET} kernel {result['kernel_deleted']} "
+          "was deleted on Kaggle.")
+    saved = result.get("saved_outputs")
+    if saved:
+        where = f" -> {saved['output_dir']}" if saved.get("output_dir") else ""
+        print(f"    {saved['message']}{where}")
+    if result["cancelled_chunks"]:
+        print(f"    Cancelled later chunks: {', '.join(result['cancelled_chunks'])}")
+    for w in result["warnings"]:
+        print(f"{Style.YELLOW}[note] {w}{Style.RESET}")
     return 0
 
 
@@ -1519,6 +1680,33 @@ def _build_subcommands(subparsers: Any) -> None:
     # account import
     _add(acc_sub, "import", help="Auto-import ~/.kaggle/kaggle.json or credentials.json")
 
+    # account export
+    p_acc_exp = _add(acc_sub, "export",
+                     help="Export the account inventory (no secrets), or with --include-secrets an "
+                          "encrypted bundle for moving accounts to another machine")
+    p_acc_exp.add_argument("--format", "-f", choices=["json", "csv"],
+                           help="Inventory format (default json)")
+    p_acc_exp.add_argument("--output", "-o", metavar="FILE", help="Write to FILE instead of stdout")
+    p_acc_exp.add_argument("--only", action="append", metavar="ACCOUNT",
+                           help="Only this account (username or id, repeatable)")
+    p_acc_exp.add_argument("--include-secrets", action="store_true",
+                           help="Write an encrypted bundle WITH credentials to -o FILE (openssl "
+                                "AES-256-CBC + HMAC-SHA256, passphrase prompted)")
+    p_acc_exp.add_argument("--passphrase-file", metavar="FILE",
+                           help="Read the bundle passphrase from FILE's first line (else "
+                                "$KAGGLE_FLEET_BUNDLE_PASSPHRASE, else a hidden prompt)")
+    p_acc_exp.add_argument("--overwrite", action="store_true", help="Replace an existing bundle file")
+
+    # account restore
+    p_acc_rst = _add(acc_sub, "restore", help="Add the accounts from an encrypted bundle")
+    p_acc_rst.add_argument("file", help="Bundle written by `kfleet account export --include-secrets`")
+    p_acc_rst.add_argument("--overwrite", action="store_true",
+                           help="Replace the credentials of accounts that are already here")
+    p_acc_rst.add_argument("--test", action="store_true",
+                           help="Test each restored account's sign-in afterwards")
+    p_acc_rst.add_argument("--passphrase-file", metavar="FILE",
+                           help="Read the passphrase from FILE's first line")
+
     # 2. notebook
     p_nb = _add(subparsers, "notebook", help="Local notebook discovery & inspection")
     nb_sub = p_nb.add_subparsers(dest="subcommand", help="Notebook action")
@@ -1574,6 +1762,19 @@ def _build_subcommands(subparsers: Any) -> None:
     p_run_dl = _add(run_sub, "download", help="Download output artifacts")
     p_run_dl.add_argument("job", nargs="?", help="Job ID (defaults to latest)")
     p_run_dl.add_argument("--path", "-p", help="Custom output directory")
+
+    # run stop
+    p_run_stop = _add(run_sub, "stop",
+                      help="Stop a running job by deleting its kernel on Kaggle (asks to confirm)")
+    p_run_stop.add_argument("job", help="Job ID or kernel slug (required: there is no default)")
+    p_run_stop.add_argument("--yes", "-y", action="store_true",
+                            help="Confirm: the kernel and its earlier versions and outputs are "
+                                 "deleted on Kaggle")
+    p_run_stop.add_argument("--no-save-outputs", dest="save_outputs", action="store_false",
+                            default=True,
+                            help="Do not download the output Kaggle still has for the kernel first")
+    p_run_stop.add_argument("--path", "-p",
+                            help="Where to save those outputs (default: <outputs>/<slug>/before-stop-<job>)")
 
     # run list
     p_run_ls = _add(run_sub, "list", help="List past execution jobs")
@@ -1716,6 +1917,10 @@ def _build_subcommands(subparsers: Any) -> None:
                            help="Output format (default: md, or json with --json)")
     p_rep_cmp.add_argument("--output", "-o", metavar="FILE", help="Write the report to FILE")
 
+    # 9. mcp
+    _add(subparsers, "mcp",
+         help="Model Context Protocol server on stdio, for AI agents (see AGENTS.md)")
+
     # 8. watchdog
     p_wd = _add(subparsers, "watchdog",
                 help="Sign-in watchdog and weekly quota digest (run by the worker)")
@@ -1770,6 +1975,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_account_remove(args, acc_mgr)
         elif args.subcommand == "import":
             return cmd_account_import(args, acc_mgr)
+        elif args.subcommand == "export":
+            return cmd_account_export(args, acc_mgr)
+        elif args.subcommand == "restore":
+            return cmd_account_restore(args, acc_mgr)
         else:
             print(f"Unknown account subcommand: {args.subcommand}", file=sys.stderr)
             return 1
@@ -1796,6 +2005,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_run_download(args, runner)
         elif args.subcommand == "sweep":
             return cmd_run_sweep(args, runner)
+        elif args.subcommand == "stop":
+            return cmd_run_stop(args, runner)
         else:
             print(f"Unknown run subcommand: {args.subcommand}", file=sys.stderr)
             return 1
@@ -1841,6 +2052,12 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_report_compare(args, runner)
         print(f"Unknown report subcommand: {args.subcommand}", file=sys.stderr)
         return 1
+
+    elif args.command == "mcp":
+        from .mcp_server import serve_stdio
+        global_args = [f"--{name.replace('_', '-')}={getattr(args, name)}"
+                       for name in ("notebooks_dir", "outputs_dir") if getattr(args, name)]
+        return serve_stdio(global_args)
 
     elif args.command == "watchdog":
         if not hasattr(args, "subcommand"):

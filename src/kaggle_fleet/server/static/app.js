@@ -968,6 +968,7 @@ function renderJobs() {
             <button class="btn btn-sm btn-ghost" data-job="status" data-id="${esc(j.id)}" title="Check status on Kaggle">${icon("refresh")}</button>
             <button class="btn btn-sm btn-ghost" data-job="download" data-id="${esc(j.id)}" title="Download outputs" ${done ? "" : "disabled"}>${icon("download")}</button>
             <button class="btn btn-sm btn-ghost" data-job="files" data-id="${esc(j.id)}" title="Browse downloaded outputs" ${j.output_dir ? "" : "disabled"}>${icon("folder")}</button>
+            ${["QUEUED", "RUNNING"].includes(j.status) ? `<button class="btn btn-sm btn-ghost btn-danger" data-job="stop" data-id="${esc(j.id)}" title="Stop this run (deletes the kernel on Kaggle)">${icon("stop")}</button>` : ""}
           </span>
         </td>
       </tr>`;
@@ -977,9 +978,28 @@ function renderJobs() {
 async function jobAction(action, id, btn) {
   if (action === "logs") return openLogs(id);
   if (action === "files") return openFiles(id);
+  let stopJob = null;
+  if (action === "stop") {
+    stopJob = S.jobs.find((j) => j.id === id);
+    if (!stopJob) return;
+    const typed = prompt(
+      `Stop ${stopJob.kernel_id}?\n\nKaggle has no cancel command, so this DELETES the kernel on Kaggle, ` +
+      `including its earlier versions and their outputs. Output Kaggle still has is downloaded first.\n\n` +
+      `Type the kernel slug (${stopJob.kernel_slug}) to confirm:`);
+    if (typed === null) return;
+    if (typed.trim() !== stopJob.kernel_slug) return toast("Slug did not match; the run was not stopped", "info");
+  }
   if (btn) btn.disabled = true;
   try {
-    if (action === "status") {
+    if (action === "stop") {
+      toast(`Stopping ${stopJob.kernel_slug}…`, "info");
+      const d = await api(`/api/runs/${encodeURIComponent(id)}/stop`, { method: "POST", body: { confirm: true } });
+      if (!d.stopped) toast(d.warnings[0] || "The run had already ended", "info");
+      else {
+        toast(`Stopped: ${d.kernel_deleted} deleted on Kaggle` + (d.saved_outputs && d.saved_outputs.output_dir ? ` (outputs saved to ${d.saved_outputs.output_dir})` : ""), "success");
+        (d.warnings || []).forEach((w) => toast(w, "info"));
+      }
+    } else if (action === "status") {
       const d = await api(`/api/runs/${encodeURIComponent(id)}?refresh=true`);
       toast(`${d.job.kernel_slug}: ${d.job.status.toLowerCase()}`, "info");
     } else if (action === "download") {

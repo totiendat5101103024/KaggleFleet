@@ -168,6 +168,7 @@ class JobRecord:
     queue_item_id: str | None = None       # set when the job was started from `kfleet queue`
     params: dict[str, Any] = field(default_factory=dict)   # `--param` values injected into the notebook
     chain_index: int | None = None         # chunk number of a `--max-chains` run (1-based)
+    stopped_at: str | None = None          # set by `kfleet run stop` (the kernel was deleted on Kaggle)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -206,6 +207,7 @@ class JobRecord:
             queue_item_id=data.get("queue_item_id"),
             params=dict(data.get("params") or {}),
             chain_index=data.get("chain_index"),
+            stopped_at=data.get("stopped_at"),
         )
 
 

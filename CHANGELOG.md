@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `kfleet run stop <job>` stops a queued or running run, and so do `POST /api/runs/:id/stop` and a stop
+  button in the web panel. Kaggle has no public cancel call, so this deletes the kernel on Kaggle (with
+  its earlier versions and outputs) after confirming that the run is still going and downloading whatever
+  output Kaggle still has. The job becomes `CANCELLED` (with `stopped_at`), and later chunks of a chained
+  run are cancelled. It needs `--yes` (CLI), `"confirm": true` (API) or typing the slug.
+- `kfleet account export [-f json|csv] [-o FILE]`: the account inventory and this week's usage, without
+  credentials.
+- `kfleet account export --include-secrets -o FILE` and `kfleet account restore FILE [--overwrite] [--test]`:
+  move accounts to another machine in an encrypted bundle (openssl AES-256-CBC with PBKDF2, plus
+  HMAC-SHA256). CLI only. Restored accounts start as `untested`.
+- `kfleet mcp`: a Model Context Protocol server on stdio (standard library only) with tools for accounts,
+  notebooks, pushing, queueing, status, logs, downloads, stopping runs and reports. Results have the same
+  shapes as `--json`.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

@@ -249,6 +249,72 @@ class AccountManager:
         return account
 
     @_locked
+    def restore_accounts(
+        self,
+        records: list[dict[str, Any]],
+        overwrite: bool = False,
+        active_id: str | None = None,
+    ) -> dict[str, list[str]]:
+        """
+        Add accounts from a decrypted migration bundle (see `account_bundle`).
+
+        An account whose username is already here is skipped unless `overwrite`,
+        which replaces its credentials but keeps its id (and so its job history).
+        Restored accounts get status "untested": tokens in an older bundle may
+        have been refreshed (and the old ones revoked) on the source machine since.
+        Returns {"added", "replaced", "skipped"} as lists of usernames.
+        """
+        doc = self.storage.load_accounts()
+        stored = doc.setdefault("accounts", [])
+        result: dict[str, list[str]] = {"added": [], "replaced": [], "skipped": []}
+        restored_ids: dict[str, str] = {}             # bundle id -> id here
+        for rec in records:
+            incoming = Account.from_dict(rec)
+            match = next((a for a in stored
+                          if a.get("username", "").lower() == incoming.username.lower()), None)
+            if match is not None:
+                if not overwrite:
+                    result["skipped"].append(incoming.username)
+                    continue
+                old_type = match.get("auth_type")
+                match["auth_type"] = incoming.auth_type
+                match["credentials"] = dict(incoming.credentials)
+                match["status"] = "untested"
+                account = Account.from_dict(match)
+                result["replaced"].append(incoming.username)
+            else:
+                taken = {a.get("id") for a in stored}
+                if not incoming.id or incoming.id in taken:
+                    slug = "".join(c if c.isalnum() else "_" for c in incoming.username.lower())
+                    incoming.id = f"acc_{slug}_{uuid.uuid4().hex[:6]}"
+                incoming.status = "untested"
+                old_type = None
+                account = incoming
+                stored.append(account.to_dict())
+                result["added"].append(incoming.username)
+            if rec.get("id"):
+                restored_ids[rec["id"]] = account.id
+            env_dir = self.envs_dir / account.id
+            if old_type and old_type != account.auth_type:
+                # A credential file of the old kind would shadow the restored one.
+                stale = env_dir / ("kaggle.json" if old_type == "api_key" else "credentials.json")
+                if stale.exists():
+                    stale.unlink()
+            if account.auth_type == "oauth_token":
+                # Replace the on-disk token even if the refresh token is unchanged.
+                cred_file = env_dir / "credentials.json"
+                if cred_file.exists():
+                    cred_file.unlink()
+            self._sync_env_credentials(account)
+
+        if not doc.get("active_account_id") and stored:
+            wanted = restored_ids.get(active_id or "")
+            doc["active_account_id"] = wanted or stored[0]["id"]
+            self._update_active_symlink(doc["active_account_id"])
+        self.storage.save_accounts(doc)
+        return result
+
+    @_locked
     def update_account(
         self,
         id_or_username: str,

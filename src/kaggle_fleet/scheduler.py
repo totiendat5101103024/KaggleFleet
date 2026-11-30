@@ -381,16 +381,38 @@ class JobQueue:
             self._update(item)
         return item
 
+    def cancel_chain_successors(self, job: JobRecord) -> list[str]:
+        """
+        Cancel the PENDING later chunks of a chained run whose chunk `job` was
+        stopped, so the chain ends instead of waiting to be skipped.
+        """
+        keys = {job.id} | ({job.queue_item_id} if job.queue_item_id else set())
+        cancelled: list[str] = []
+        with self.storage.transaction():
+            items = self._load()
+            for item in items:
+                if item.chain_parent in keys and item.state == QueueState.PENDING:
+                    item.state = QueueState.CANCELLED
+                    item.last_error = f"chain stopped: {job.id} was stopped with `kfleet run stop`"
+                    item.updated_at = utc_now_iso()
+                    cancelled.append(item.id)
+                    keys.add(item.id)
+            if cancelled:
+                self._save_all(items)
+        return cancelled
+
     def cancel(self, item_id: str) -> QueueItem:
-        """Cancel a PENDING item. Runs already on Kaggle can only be stopped on kaggle.com."""
+        """Cancel a PENDING item. Runs already on Kaggle are stopped with `kfleet run stop`."""
         with self.storage.transaction():
             items = self._load()
             for item in items:
                 if item.id != item_id:
                     continue
                 if item.state != QueueState.PENDING:
-                    hint = (" It is already on Kaggle; stop it on kaggle.com."
-                            if item.state in (QueueState.DISPATCHED, QueueState.DISPATCHING) else "")
+                    hint = (f" It is already on Kaggle; stop it with `kfleet run stop {item.job_id}`."
+                            if item.state == QueueState.DISPATCHED and item.job_id else
+                            " It is being pushed right now." if item.state == QueueState.DISPATCHING
+                            else "")
                     raise ValueError(f"Queue item '{item_id}' is {item.state}, not PENDING.{hint}")
                 item.state = QueueState.CANCELLED
                 item.updated_at = utc_now_iso()
@@ -859,3 +881,18 @@ class JobQueue:
         for item in self._load():
             out[item.state] = out.get(item.state, 0) + 1
         return out
+
+
+def stop_run(runner: KaggleRunner, job_id: str, save_outputs: bool = True,
+             save_dir: str | Path | None = None) -> dict[str, Any]:
+    """
+    `kfleet run stop` / `POST /api/runs/:id/stop`: delete the run's kernel on
+    Kaggle (see `KaggleRunner.stop_job`) and cancel the pending later chunks of a
+    chained run. The result adds `cancelled_chunks` to `stop_job`'s.
+    """
+    result = runner.stop_job(job_id, save_outputs=save_outputs, save_dir=save_dir)
+    result["cancelled_chunks"] = []
+    if result["stopped"]:
+        job = JobRecord.from_dict(result["job"])
+        result["cancelled_chunks"] = JobQueue(runner).cancel_chain_successors(job)
+    return result

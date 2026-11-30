@@ -25,6 +25,18 @@ and include steps to reproduce. We aim to respond within a week.
 - Exposing `kfleet serve` on a network address. The panel has no authentication, which is documented.
   Use an SSH tunnel instead.
 
+**Account bundles** (`kfleet account export --include-secrets`) contain every exported account's
+credentials. They are encrypted with `openssl enc -aes-256-cbc -pbkdf2` (600,000 PBKDF2-SHA256 rounds)
+and authenticated with an HMAC-SHA256 whose key is derived separately from the passphrase; the HMAC is
+checked before decryption. The passphrase is passed to `openssl` over an inherited pipe (`-pass fd:N`),
+never in argv or the environment of the child, and the plaintext never touches disk. Creating a bundle is
+CLI-only. The web panel, `/api/*` and the MCP server never export or restore credentials. A bundle is
+only as strong as its passphrase: use a long one, and delete the file once it has been restored.
+
+**The MCP server** (`kfleet mcp`) exposes run, queue and report tools only. It cannot sign in, add,
+remove or switch accounts, change notification or watchdog settings, or start servers. `stop_run`
+deletes a kernel on Kaggle and requires `confirm: true`.
+
 ## Hardening tips
 
 - Keep `kfleet serve` on `127.0.0.1` (the default).

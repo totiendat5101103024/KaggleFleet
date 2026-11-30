@@ -176,6 +176,22 @@ kfleet account switch alice  # change the default account for pushes
 kfleet account remove alice  # deletes the local sandbox only; the Kaggle account is untouched
 ```
 
+### Moving accounts to another machine
+
+```bash
+kfleet account export -f csv -o team.csv            # inventory and this week's usage, no secrets
+kfleet account export --include-secrets -o fleet.enc # encrypted bundle WITH credentials (asks for a passphrase)
+kfleet account restore fleet.enc --test             # on the new machine; --overwrite replaces existing ones
+```
+
+The bundle is encrypted with `openssl` (AES-256-CBC, key from PBKDF2-SHA256 with 600,000 rounds) and
+authenticated with HMAC-SHA256, so a wrong passphrase or a changed file is refused before anything is
+decrypted. It is written with mode `0600`, and the passphrase reaches `openssl` through a pipe, never the
+command line. For scripts, use `--passphrase-file FILE` or `KAGGLE_FLEET_BUNDLE_PASSPHRASE`. Restored
+accounts are `untested` until `kfleet account test` (or `--test`) passes. OAuth tokens keep refreshing
+on the old machine, so an old bundle can go stale: sign in again if a restored account fails its test.
+Exporting credentials is CLI-only; the web panel and the REST API never offer it.
+
 ## Running notebooks
 
 ```bash
@@ -210,6 +226,14 @@ Kernels are always created as **private**.
 
 **Re-running a notebook** pushes a new version of the same kernel. Every push starts a new run on
 Kaggle and uses GPU quota.
+
+**Stopping a run.** `kfleet run stop <job>` (or the stop button in the web panel) ends a queued or
+running run. Kaggle offers no public way to cancel a run from outside kaggle.com, so this **deletes the
+kernel** on Kaggle, together with its earlier versions and their outputs. Before deleting, it checks that
+the run is still going (a run that has finished is left alone) and downloads whatever output Kaggle still
+has for the kernel into `<outputs>/<slug>/before-stop-<job>/` (`--no-save-outputs` skips this). It asks
+you to type the kernel slug; pass `--yes` in scripts. The job becomes `CANCELLED`, and the pending later
+chunks of a `--max-chains` run are cancelled too.
 
 **Preflight checks.** Before pushing, KaggleFleet checks for problems that would waste a push and stops
 without contacting Kaggle if it finds one. It blocks the push when the notebook has no non-empty code
@@ -442,7 +466,7 @@ The panel has five views:
 - **Accounts:** add, test, switch and remove accounts, with each account's estimated GPU hours this quota week and a countdown to the weekly reset.
 - **Launch notebook:** pick a notebook, an account and hardware, then push.
 - **Jobs:** status for every run, with a progress bar parsed from the latest log line (`epoch 3/10 loss=0.41`, tqdm bars). **Logs** streams new output live while a run is active (the server checks Kaggle every 15 s and sends only new lines) and shows the current epoch and metrics. The **folder** button browses downloaded outputs: text and JSON files, CSV tables and plots are previewed in place, and **Run report** opens the HTML run report.
-- **Queue:** worker and watchdog status, queued runs (raise or lower the priority of pending runs, or cancel them), and pipelines with each stage's state. **Run pipeline** validates a `fleet.json` definition, shows how many runs it starts, then queues it. Runs already on Kaggle can only be stopped on kaggle.com.
+- **Queue:** worker and watchdog status, queued runs (raise or lower the priority of pending runs, or cancel them), and pipelines with each stage's state. **Run pipeline** validates a `fleet.json` definition, shows how many runs it starts, then queues it. The **Jobs** tab has a stop button for queued and running runs (it deletes the kernel on Kaggle; see [Stopping a run](#running-notebooks)).
 - **Settings:** notification channels (Telegram, webhook, shell command), which events notify, and a test message; watchdog intervals, a sign-in check and the quota digest (preview or send); uploading a local folder as a private dataset; and the usage report.
 
 The launch form runs a notebook now, **adds it to the queue** (with dependencies, on-failure, priority and attached or bridged outputs) or plans a **sweep** (it shows the run count before queueing anything). It also takes parameters, extra sources (competitions, kernel outputs, models), chained runs longer than 12 hours, and local data folders to upload. Account cards have an **Edit** button for the label, quota note and notes.
@@ -484,6 +508,21 @@ $ kfleet run logs   job_20261121_101500_nb-02-train_3f2a --json
 $ kfleet run download job_20261121_101500_nb-02-train_3f2a --json   # lists the downloaded files
 ```
 
+### MCP server
+
+`kfleet mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server on stdio, so agents
+can call KaggleFleet as tools (`list_accounts`, `push_notebook`, `queue_job`, `run_status`, `run_logs`,
+`download_outputs`, `stop_run`, `run_report`, `compare_runs`, `usage_report`, and more). Each tool runs the
+matching `--json` command, so results have the same shapes and never contain credentials. Signing in,
+changing accounts, exporting credentials and notification settings are not exposed. For example, with
+Claude Code:
+
+```bash
+claude mcp add kaggle-fleet -- kfleet mcp --notebooks-dir ./notebooks
+```
+
+Or in a client's JSON config: `{"mcpServers": {"kaggle-fleet": {"command": "kfleet", "args": ["mcp"]}}}`.
+
 [`AGENTS.md`](https://github.com/towhaEL/KaggleFleet/blob/main/AGENTS.md) is a guide written for coding agents such as Claude Code or Codex:
 the workflow, the JSON shapes, how to pick an account with spare GPU quota, and what not to do.
 Copy it, or link to it, from your research repo's own `AGENTS.md` / `CLAUDE.md`.
@@ -498,6 +537,8 @@ Copy it, or link to it, from your research repo's own `AGENTS.md` / `CLAUDE.md`.
 | `KAGGLE_FLEET_KAGGLE_BIN` | auto-detected | Path to the `kaggle` executable |
 | `KAGGLE_FLEET_SLUG_PREFIX` | `nb` | Prefix for slugs derived from file names that start with a digit |
 | `KAGGLE_FLEET_TELEGRAM_BOT_TOKEN`, `KAGGLE_FLEET_TELEGRAM_CHAT_ID` | unset | Telegram notifications without a config file |
+| `KAGGLE_FLEET_BUNDLE_PASSPHRASE` | unset | Passphrase for `account export --include-secrets` / `account restore` without a prompt |
+| `KAGGLE_FLEET_OPENSSL_BIN` | `openssl` on `PATH` | The `openssl` used to encrypt account bundles |
 | `KAGGLE_FLEET_QUOTA_RESET` | `sat 00:00` | Weekly quota reset as `<weekday> HH:MM` in UTC; change it if Kaggle's quota page shows a different reset |
 
 `--notebooks-dir` and `--outputs-dir` override the matching variables for a single command.
@@ -526,9 +567,10 @@ the Kaggle CLI stores them. Run KaggleFleet on a machine you trust. See [`SECURI
 kfleet [--json] [--notebooks-dir DIR] [--outputs-dir DIR] <command>
 
 account   list | add | add-oauth | login | switch | test | remove | import
+          | export [-f json|csv] [-o FILE] [--include-secrets] | restore <file> [--overwrite] [--test]
 notebook  list | inspect <notebook>
 run       push <notebook> [--param K=V] [--max-chains N] [--local-data DIR] | sweep <notebook> --grid K=V1,V2
-          | list | status [job] | logs [job] | download [job]
+          | list | status [job] | logs [job] | download [job] | stop <job> [--yes]
 queue     add <notebook> [--after ID] [--on-failure] [--priority] [--attach-outputs|--bridge]
           | list | cancel <item> | priority <item> <N> | clear
 dataset   sync <dir> [--slug OWNER/SLUG] | status <OWNER/SLUG>
@@ -537,6 +579,7 @@ worker    [--interval SECONDS] [--once] [--no-download] [--no-dispatch] [--no-wa
 watchdog  status | config [--auth-every H] [--digest-before H] | check [--account A] | digest [--send]
 serve     [--host] [--port] [--open] [--allow-host HOST] [--no-worker]
 doctor
+mcp       (MCP server on stdio for AI agents)
 notify    status | telegram | webhook <url> | command <cmd> | events <EVENT...> | remove <channel> | test
 report    usage [--since] [--format md|html|csv|json] [-o FILE]
           | run [job] [--format md|html|json] [-o FILE] [--fetch-logs] [--send]
@@ -550,7 +593,7 @@ Run `kfleet <command> <subcommand> --help` for every option.
 
 - **The GPU hours shown are estimates.** They count only runs launched through KaggleFleet, and a run's end time is when KaggleFleet noticed it finished. Kaggle's own quota page is authoritative.
 - **Status is polled.** Status comes from `kaggle kernels status`, so runs are refreshed only while a `kfleet worker` or `kfleet serve` is running, while you watch them (`--watch`), or when you ask (`run status`).
-- **Kernels cannot be cancelled from here** because the Kaggle CLI does not support it. Stop a run on kaggle.com.
+- **Stopping a run deletes its kernel.** Kaggle has no public cancel call, so `kfleet run stop` deletes the kernel (and its earlier versions and outputs) on Kaggle. To keep the kernel, stop the run on kaggle.com instead.
 - **Linux and macOS only** (symlink-based sandboxes). On Windows, use WSL.
 
 ## Development

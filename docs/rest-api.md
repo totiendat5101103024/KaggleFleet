@@ -50,8 +50,17 @@ Account objects never include credentials: `credentials` is always `{}`.
 | GET | `/api/runs/:id/logs` | | Kernel logs: raw `logs`, plain `text` and parsed `progress` |
 | GET | `/api/runs/:id/logs/stream` | | Live logs as Server-Sent Events (see below) |
 | POST | `/api/runs/:id/download` | `{output_path?}` | Download outputs (defaults to `<outputs dir>/<slug>`) |
+| POST | `/api/runs/:id/stop` | `{confirm: true, save_outputs?}` | Stop a queued/running run by **deleting its kernel** on Kaggle (see below) |
 | GET | `/api/runs/:id/files` | `?path=rel/path` | Without `path`: the downloaded files. With it: a preview |
 | GET | `/api/runs/:id/report` | `?format=json\|md\|html` | Run report (`html` is a standalone page) |
+
+**Stopping a run.** Kaggle has no public cancel call, so `POST /api/runs/:id/stop` deletes the kernel on
+Kaggle, with its earlier versions and their outputs. The body must contain `"confirm": true` (otherwise
+`400`). Output Kaggle still has for the kernel is downloaded first unless `"save_outputs": false`. The
+reply is `{"success": true, "stopped", "job", "kernel_deleted", "saved_outputs", "warnings",
+"cancelled_chunks"}`. `stopped` is `false`, and nothing is deleted, when the run had already ended on
+Kaggle. A job that is not `QUEUED`/`RUNNING` gives `400`, and a delete Kaggle refuses gives `502` with the
+job unchanged.
 
 `GET /api/runs` adds `progress` to queued and running jobs, parsed from the stored log snippet (no Kaggle
 call): `{"kind": "epoch", "current": 3, "total": 10, "percent": 30.0, "metrics": {"loss": 0.41}}`, or
