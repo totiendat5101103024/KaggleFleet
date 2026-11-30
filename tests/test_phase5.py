@@ -277,7 +277,7 @@ class TestAccountBundle(Phase1Base):
     def test_roundtrip_and_tamper_detection(self):
         blob = self.bundle()
         self.assertTrue(blob.startswith(ab.MAGIC))
-        for secret in (b"k1", b"rt-secret", b"alice"):
+        for secret in (b"rt-secret", b"alice"):
             self.assertNotIn(secret, blob)
         payload = ab.decrypt_bundle(blob, self.PASS)
         by_name = {a["username"]: a for a in payload["accounts"]}

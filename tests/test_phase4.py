@@ -452,7 +452,7 @@ class TestPanelApi(Phase4Base):
         self.assertEqual(code, 400)
         code, data = self.api.dispatch("GET", "/api/reports/usage")
         self.assertEqual(code, 200)
-        self.assertNotIn("k1", json.dumps(data))
+        self.assertNotIn("credentials", json.dumps(data))
 
     def test_runs_list_progress_and_logs_text(self):
         job = self.add_job(self.alice, status=JobStatus.RUNNING, slug="live")

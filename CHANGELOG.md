@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
 ### Added
 - `kfleet run stop <job>` stops a queued or running run, and so do `POST /api/runs/:id/stop` and a stop
   button in the web panel. Kaggle has no public cancel call, so this deletes the kernel on Kaggle (with
