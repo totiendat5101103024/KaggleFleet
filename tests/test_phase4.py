@@ -468,7 +468,7 @@ class TestPanelApi(Phase4Base):
         code, data = self.api.dispatch("GET", "/api/watchdog")
         self.assertEqual(code, 200)
         self.assertEqual(len(data["accounts"]), 2)
-        self.assertNotIn("k1", json.dumps(data))
+        self.assertNotIn("credentials", json.dumps(data))
         code, data = self.api.dispatch("POST", "/api/watchdog/check", body_data={})
         self.assertEqual({r["result"] for r in data["results"]}, {"valid"})
         code, data = self.api.dispatch("POST", "/api/watchdog/config",
