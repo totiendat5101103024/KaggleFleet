@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
 ### Added
 - `--account auto` for `run push` (and `"account_id": "auto"` in `POST /api/runs`, the web panel's
   "Auto-pick best account" option) picks a valid account with a free session slot and the most estimated
