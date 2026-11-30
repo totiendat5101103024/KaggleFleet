@@ -372,29 +372,36 @@ def cmd_notebook_inspect(args: argparse.Namespace, nb_mgr: NotebookManager) -> i
 # Run Subcommands
 # -------------------------------------------------------------------------
 
-def cmd_run_push(args: argparse.Namespace, runner: KaggleRunner) -> int:
-    enable_gpu = not args.no_gpu
-    enable_internet = not args.no_internet
-    accelerator = "None" if args.no_gpu else (args.accelerator or "NvidiaTeslaT4")
-
-    options = RunOptions(
+def _run_options(args: argparse.Namespace) -> RunOptions:
+    """RunOptions from the flags shared by `run push` and `queue add`."""
+    return RunOptions(
         notebook=args.notebook,
         account_id=args.account,
         title=args.title,
         slug=args.slug,
-        accelerator=accelerator,
-        enable_gpu=enable_gpu,
-        enable_internet=enable_internet,
+        accelerator="None" if args.no_gpu else (args.accelerator or "NvidiaTeslaT4"),
+        enable_gpu=not args.no_gpu,
+        enable_internet=not args.no_internet,
         dataset_sources=args.dataset or [],
         competition_sources=args.competition or [],
         kernel_sources=args.kernel_source or [],
         model_sources=args.model or [],
         auto_download=args.auto_download,
-        watch=args.watch,
-        timeout=args.timeout or 12 * 3600,
+        watch=getattr(args, "watch", False),
+        timeout=getattr(args, "timeout", None) or 12 * 3600,
         strip_outputs=args.strip_outputs,
         force=args.force,
     )
+
+
+def _print_preflight(e: PreflightError) -> None:
+    for c in e.checks:
+        color = Style.RED if c["level"] == "error" else Style.YELLOW
+        print(f"  {color}{c['level']}:{Style.RESET} {c['message']}", file=sys.stderr)
+
+
+def cmd_run_push(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    options = _run_options(args)
 
     notes: list[str] = []
     if args.on_complete or args.on_error:
@@ -420,9 +427,7 @@ def cmd_run_push(args: argparse.Namespace, runner: KaggleRunner) -> int:
                 return 1
             print(f"{Style.RED}[!] Preflight checks blocked the push (no Kaggle quota used):{Style.RESET}",
                   file=sys.stderr)
-            for c in e.checks:
-                color = Style.RED if c["level"] == "error" else Style.YELLOW
-                print(f"  {color}{c['level']}:{Style.RESET} {c['message']}", file=sys.stderr)
+            _print_preflight(e)
             print("Fix the problem, or pass --force to push anyway.", file=sys.stderr)
             return 1
 
@@ -590,6 +595,169 @@ def cmd_run_list(args: argparse.Namespace, runner: KaggleRunner) -> int:
 
 
 # -------------------------------------------------------------------------
+# Queue Subcommands
+# -------------------------------------------------------------------------
+
+def _worker_note(runner: KaggleRunner) -> str | None:
+    from .worker import worker_status
+
+    if worker_status(runner.storage.base_dir)["running"]:
+        return None
+    return ("No worker is running, so queued runs will not start yet. Start one with "
+            "`kfleet worker` (or `kfleet serve`).")
+
+
+def cmd_queue_add(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .scheduler import JobQueue
+
+    queue = JobQueue(runner)
+    try:
+        item = queue.add(_run_options(args), depends_on=args.after or [],
+                         on_failure=args.on_failure, priority=args.priority,
+                         attach_outputs=args.attach_outputs, max_runtime=args.max_runtime)
+    except PreflightError as e:
+        if args.json:
+            emit({"success": False, "error": str(e), "preflight": e.checks})
+            return 1
+        print(f"{Style.RED}[!] Preflight checks failed; nothing was queued:{Style.RESET}", file=sys.stderr)
+        _print_preflight(e)
+        return 1
+    except (ValueError, OSError) as e:
+        return fail(args, "Could not queue the run", e)
+
+    note = _worker_note(runner)
+    if args.json:
+        return emit({"success": True, "item": queue.public(item), "notes": [note] if note else []})
+    print(f"{Style.GREEN}[+] Queued:{Style.RESET} {item.id} "
+          f"({Path(item.options['notebook']).name}, account {item.options.get('account_id') or 'active'})")
+    if item.depends_on:
+        print(f"    runs after: {', '.join(item.depends_on)} (on failure: {item.on_failure})")
+    if note:
+        print(f"{Style.YELLOW}[note] {note}{Style.RESET}")
+    return 0
+
+
+def cmd_queue_list(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .scheduler import JobQueue
+    from .worker import worker_status
+
+    queue = JobQueue(runner)
+    items = queue.list(include_finished=args.all)
+    worker = worker_status(runner.storage.base_dir)
+    if args.json:
+        return emit({"items": [queue.public(i) for i in items], "counts": queue.counts(),
+                     "worker": worker})
+    if not items:
+        print(f"{Style.YELLOW}The queue is empty.{Style.RESET}" +
+              ("" if args.all else " (`--all` shows finished items too)"))
+    else:
+        headers = ["Item", "Notebook", "Account", "Prio", "State", "Job / Note"]
+        rows = []
+        for i in items:
+            d = queue.public(i)
+            color = {"PENDING": Style.YELLOW, "DISPATCHED": Style.GREEN}.get(i.state, Style.RED)
+            if i.state == "CANCELLED":
+                color = Style.DIM
+            note = (f"{i.job_id} ({d['job_status']})" if i.job_id and i.state == "DISPATCHED"
+                    else (i.last_error or ("after " + ", ".join(i.depends_on) if i.depends_on else "")))
+            rows.append([i.id, Path(d["notebook"] or "").name[:28],
+                         d["job_username"] or d["account"] or "active", str(i.priority),
+                         f"{color}{i.state}{Style.RESET}", note[:70]])
+        print(f"\n{Style.BOLD}KaggleFleet queue ({len(items)}):{Style.RESET}\n")
+        print(format_table(headers, rows))
+    state = (f"{Style.GREEN}running{Style.RESET} ({worker['owner']}, pid {worker['pid']})"
+             if worker["running"] else f"{Style.YELLOW}not running{Style.RESET} (start `kfleet worker`)")
+    print(f"\nWorker: {state}\n")
+    return 0
+
+
+def cmd_queue_cancel(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .scheduler import JobQueue
+
+    queue = JobQueue(runner)
+    try:
+        item = queue.cancel(args.item)
+    except (LookupError, ValueError) as e:
+        return fail(args, "", e)
+    if args.json:
+        return emit({"success": True, "item": queue.public(item)})
+    print(f"{Style.GREEN}[+] Cancelled{Style.RESET} {item.id}")
+    return 0
+
+
+def cmd_queue_clear(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .scheduler import JobQueue
+
+    result = JobQueue(runner).clear(pending=args.pending)
+    if args.json:
+        return emit({"success": True, **result})
+    print(f"{Style.GREEN}[+] Removed {result['removed']} finished item(s)"
+          + (f" and cancelled {result['cancelled']} pending item(s)" if args.pending else "")
+          + f".{Style.RESET} {result['remaining']} left.")
+    return 0
+
+
+# -------------------------------------------------------------------------
+# Worker Subcommand
+# -------------------------------------------------------------------------
+
+def cmd_worker(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .worker import FleetWorker, WorkerBusyError, now_ts, worker_status
+
+    if getattr(args, "subcommand", None) == "status":
+        st = worker_status(runner.storage.base_dir)
+        if args.json:
+            return emit(st)
+        if st["running"]:
+            print(f"{Style.GREEN}Worker running{Style.RESET}: {st['owner']}, pid {st['pid']}, "
+                  f"since {st['started_at']}, last heartbeat {st['heartbeat_age_seconds']}s ago"
+                  + (f" {Style.RED}(stale){Style.RESET}" if st["stale"] else ""))
+        else:
+            print(f"{Style.YELLOW}No worker is running.{Style.RESET} Start one with `kfleet worker`.")
+        return 0
+
+    log = (lambda msg: None) if args.json else (
+        lambda msg: print(f"{Style.DIM}{now_ts()}{Style.RESET} {msg}", flush=True))
+    worker = FleetWorker(runner, interval=args.interval, auto_download=args.auto_download,
+                         dispatch=not args.no_dispatch, owner="worker", log=log)
+    try:
+        worker.start()
+    except WorkerBusyError as e:
+        return fail(args, "", e)
+
+    if args.once:
+        try:
+            summary = worker.tick()
+        finally:
+            worker.release()
+        if args.json:
+            return emit({"success": not summary["errors"], **summary})
+        print(f"Polled {summary['polled']} job(s), {len(summary['finished'])} finished, "
+              f"{len(summary['downloaded'])} downloaded, "
+              f"{sum(1 for e in summary['dispatch'] if e.get('event') == 'dispatched')} queued run(s) pushed.")
+        for err in summary["errors"]:
+            print(f"{Style.YELLOW}[warn] {err}{Style.RESET}", file=sys.stderr)
+        return 0
+
+    import signal
+
+    def _stop(sig: Any, frame: Any) -> None:
+        worker.stop()
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    if not args.json:
+        print(f"{Style.BOLD}KaggleFleet worker{Style.RESET} (pid {os.getpid()}) polling every "
+              f"{worker.interval}s; state dir {runner.storage.base_dir}")
+        print(f"Downloads: {'on' if args.auto_download else 'off'} | queue dispatch: "
+              f"{'off' if args.no_dispatch else 'on'} | Ctrl+C or SIGTERM to stop.", flush=True)
+    worker.run(on_tick=(lambda s: emit(s)) if args.json else None)
+    if not args.json:
+        print("Worker stopped.")
+    return 0
+
+
+# -------------------------------------------------------------------------
 # Notify Subcommands
 # -------------------------------------------------------------------------
 
@@ -650,7 +818,7 @@ def cmd_notify(args: argparse.Namespace, storage: StorageEngine) -> int:
     print(f"  {Style.BOLD}events{Style.RESET}    {', '.join(cfg['events'])} "
           f"{Style.DIM}(available: {', '.join(NOTIFICATION_EVENTS)}){Style.RESET}")
     print(f"{Style.DIM}Notifications are sent by whichever kfleet process sees a job change: "
-          f"`run push --watch`, `run status` or `kfleet serve`.{Style.RESET}")
+          f"`kfleet worker`, `kfleet serve`, `run push --watch` or `run status`.{Style.RESET}")
     return 0
 
 
@@ -701,7 +869,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     try:
         return run_server(host=host, port=port, open_browser=args.open,
                           notebooks_dir=args.notebooks_dir, outputs_dir=args.outputs_dir,
-                          allowed_hosts=args.allow_host)
+                          allowed_hosts=args.allow_host, background_worker=not args.no_worker)
     except OSError as e:
         hint = " Is another server using it? Try --port." if e.errno in (48, 98, 10048) else ""
         return fail(args, f"Could not listen on {host}:{port}", f"{e.strerror or e}.{hint}")
@@ -750,6 +918,13 @@ def cmd_doctor(args: argparse.Namespace, mgr: AccountManager, nb_mgr: NotebookMa
     check("notebooks", bool(notebooks),
           f"{len(notebooks)} found in {nb_mgr.notebooks_dir}", required=False)
     check("outputs_dir", True, str(runner.outputs_dir), required=False)
+    from .worker import worker_status
+    ws = worker_status(mgr.base_dir)
+    check("worker", ws["running"] and not ws["stale"],
+          (f"{ws['owner']} pid {ws['pid']}, heartbeat {ws['heartbeat_age_seconds']}s ago"
+           + (" (stale: the loop may be stuck)" if ws["stale"] else "")) if ws["running"] else
+          "Not running. Queued runs and unattended downloads need `kfleet worker` or `kfleet serve`.",
+          required=False)
 
     healthy = all(c["ok"] for c in checks if c["required"])
     if args.json:
@@ -802,6 +977,44 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", help="Command category")
     _build_subcommands(subparsers)
     return parser
+
+
+def _add_run_flags(p: argparse.ArgumentParser) -> None:
+    """Flags shared by `run push` and `queue add`."""
+    p.add_argument("notebook", help="Notebook filename or path")
+    p.add_argument(
+        "--account", "-a",
+        help="Account ID or username, or 'auto' to pick the valid account with the most "
+             "quota left and a free session slot (defaults to the active account)")
+    p.add_argument("--title", "-t", help="Kernel title on Kaggle")
+    p.add_argument("--slug", "-s", help="Kernel slug")
+    p.add_argument(
+        "--accelerator",
+        choices=["NvidiaTeslaT4", "NvidiaTeslaP100", "TpuV5E8", "None"],
+        default="NvidiaTeslaT4",
+        help="Hardware accelerator (default: NvidiaTeslaT4)",
+    )
+    p.add_argument("--no-gpu", action="store_true", help="Run on standard CPU")
+    p.add_argument("--no-internet", action="store_true", help="Disable internet access")
+    p.add_argument(
+        "--max-runtime", type=int, default=None,
+        help="Kill the kernel on Kaggle after this many seconds (default: Kaggle's 12h limit)")
+    p.add_argument("--dataset", action="append", metavar="OWNER/SLUG",
+                   help="Attach a dataset (repeatable)")
+    p.add_argument("--competition", action="append", metavar="SLUG",
+                   help="Attach a competition's data (repeatable)")
+    p.add_argument("--kernel-source", action="append", metavar="OWNER/SLUG",
+                   help="Attach another kernel's output (repeatable)")
+    p.add_argument("--model", action="append", metavar="OWNER/MODEL/FRAMEWORK/VARIATION/VERSION",
+                   help="Attach a Kaggle model (repeatable)")
+    p.add_argument("--auto-download", action="store_true", default=True,
+                   help="Download outputs when the run completes (default)")
+    p.add_argument("--no-download", dest="auto_download", action="store_false",
+                   help="Do not download outputs automatically (--watch, kfleet worker, kfleet serve)")
+    p.add_argument("--strip-outputs", action="store_true",
+                   help="Upload a copy without saved cell outputs (your file is not changed)")
+    p.add_argument("--force", action="store_true",
+                   help="Push even if preflight checks fail (busy account, quota, empty notebook)")
 
 
 def _build_subcommands(subparsers: Any) -> None:
@@ -875,43 +1088,11 @@ def _build_subcommands(subparsers: Any) -> None:
 
     # run push
     p_run_push = _add(run_sub, "push", help="Push notebook to Kaggle for execution")
-    p_run_push.add_argument("notebook", help="Notebook filename or path")
-    p_run_push.add_argument(
-        "--account", "-a",
-        help="Account ID or username, or 'auto' to pick the valid account with the most "
-             "quota left and a free session slot (defaults to the active account)")
-    p_run_push.add_argument("--title", "-t", help="Kernel title on Kaggle")
-    p_run_push.add_argument("--slug", "-s", help="Kernel slug")
-    p_run_push.add_argument(
-        "--accelerator",
-        choices=["NvidiaTeslaT4", "NvidiaTeslaP100", "TpuV5E8", "None"],
-        default="NvidiaTeslaT4",
-        help="Hardware accelerator (default: NvidiaTeslaT4)",
-    )
-    p_run_push.add_argument("--no-gpu", action="store_true", help="Run on standard CPU")
-    p_run_push.add_argument("--no-internet", action="store_true", help="Disable internet access")
-    p_run_push.add_argument(
-        "--max-runtime", type=int, default=None,
-        help="Kill the kernel on Kaggle after this many seconds (default: Kaggle's 12h limit)")
+    _add_run_flags(p_run_push)
     p_run_push.add_argument(
         "--timeout", type=int, default=12 * 3600,
         help="How long --watch keeps polling, in seconds (the kernel is unaffected)")
-    p_run_push.add_argument("--dataset", action="append", metavar="OWNER/SLUG",
-                            help="Attach a dataset (repeatable)")
-    p_run_push.add_argument("--competition", action="append", metavar="SLUG",
-                            help="Attach a competition's data (repeatable)")
-    p_run_push.add_argument("--kernel-source", action="append", metavar="OWNER/SLUG",
-                            help="Attach another kernel's output (repeatable)")
-    p_run_push.add_argument("--model", action="append", metavar="OWNER/MODEL/FRAMEWORK/VARIATION/VERSION",
-                            help="Attach a Kaggle model (repeatable)")
     p_run_push.add_argument("--watch", "-w", action="store_true", help="Stream logs until completion")
-    p_run_push.add_argument("--auto-download", action="store_true", default=True, help="Auto download outputs")
-    p_run_push.add_argument("--no-download", dest="auto_download", action="store_false",
-                            help="Do not download outputs after --watch completes")
-    p_run_push.add_argument("--strip-outputs", action="store_true",
-                            help="Upload a copy without saved cell outputs (your file is not changed)")
-    p_run_push.add_argument("--force", action="store_true",
-                            help="Push even if preflight checks fail (busy account, quota, empty notebook)")
     p_run_push.add_argument("--on-complete", metavar="CMD",
                             help="Shell command to run when the job completes (with --watch). "
                                  "Event JSON on stdin, KFLEET_* environment variables")
@@ -937,6 +1118,39 @@ def _build_subcommands(subparsers: Any) -> None:
     p_run_ls.add_argument("--all", action="store_true", help="Show all jobs")
     p_run_ls.add_argument("--limit", "-n", type=int, default=20, help="Max jobs to show")
 
+    # 3b. queue
+    p_q = _add(subparsers, "queue", help="Queue runs for `kfleet worker` to push when their turn comes")
+    q_sub = p_q.add_subparsers(dest="subcommand", help="Queue action")
+    p_q_add = _add(q_sub, "add", help="Queue a notebook run (nothing is pushed until a worker runs)")
+    _add_run_flags(p_q_add)
+    p_q_add.add_argument("--after", action="append", metavar="ID",
+                         help="Start only after this queue item or job (id or kernel slug) has "
+                              "COMPLETE or DOWNLOADED status (repeatable)")
+    p_q_add.add_argument("--on-failure", choices=["stop", "continue"], default="stop",
+                         help="If a dependency fails: skip this run (stop, default) or run anyway")
+    p_q_add.add_argument("--priority", type=int, default=0, help="Higher runs first (default 0)")
+    p_q_add.add_argument("--attach-outputs", action="store_true",
+                         help="Attach the --after runs' outputs as kernel sources; the run then "
+                              "uses the same account as its dependencies")
+    p_q_ls = _add(q_sub, "list", help="Show pending items (--all for finished ones too)")
+    p_q_ls.add_argument("--all", action="store_true", help="Include dispatched, failed and cancelled items")
+    p_q_cancel = _add(q_sub, "cancel", help="Cancel a pending item")
+    p_q_cancel.add_argument("item", help="Queue item id")
+    p_q_clear = _add(q_sub, "clear", help="Remove finished items from the queue")
+    p_q_clear.add_argument("--pending", action="store_true", help="Also cancel and remove pending items")
+
+    # 3c. worker
+    p_wk = _add(subparsers, "worker",
+                help="Background worker: poll runs, download outputs, push queued runs")
+    p_wk.add_argument("--interval", type=int, default=60,
+                      help="Seconds between polls (default 60, minimum 10)")
+    p_wk.add_argument("--once", action="store_true", help="Run a single pass and exit (for cron)")
+    p_wk.add_argument("--no-download", dest="auto_download", action="store_false", default=True,
+                      help="Do not download outputs of finished runs")
+    p_wk.add_argument("--no-dispatch", action="store_true", help="Do not push queued runs")
+    wk_sub = p_wk.add_subparsers(dest="subcommand", help="Worker action")
+    _add(wk_sub, "status", help="Is a worker running for this state directory?")
+
     # 4. serve
     p_srv = _add(subparsers, "serve", help="Launch Modern Web UI Dashboard")
     p_srv.add_argument("--host", default="127.0.0.1", help="Host interface (default: 127.0.0.1)")
@@ -945,6 +1159,8 @@ def _build_subcommands(subparsers: Any) -> None:
     p_srv.add_argument("--allow-host", action="append", metavar="HOST",
                        help="Extra hostname the panel may be reached as (repeatable), "
                             "e.g. when behind a reverse proxy")
+    p_srv.add_argument("--no-worker", action="store_true",
+                       help="Do not run the background worker inside the server")
 
     # 5. doctor
     _add(subparsers, "doctor", help="Check Kaggle CLI, state dir, accounts and notebooks")
@@ -1045,6 +1261,18 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Unknown run subcommand: {args.subcommand}", file=sys.stderr)
             return 1
+
+    elif args.command == "queue":
+        handlers = {None: cmd_queue_list, "list": cmd_queue_list, "add": cmd_queue_add,
+                    "cancel": cmd_queue_cancel, "clear": cmd_queue_clear}
+        if args.subcommand is None:
+            args.all = False
+        return handlers[args.subcommand](args, runner)
+
+    elif args.command == "worker":
+        if not hasattr(args, "subcommand"):
+            args.subcommand = None
+        return cmd_worker(args, runner)
 
     elif args.command == "serve":
         return cmd_serve(args)

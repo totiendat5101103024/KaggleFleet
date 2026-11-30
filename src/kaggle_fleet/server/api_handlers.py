@@ -15,7 +15,9 @@ from ..account_manager import AccountManager
 from ..models import JobStatus, RunOptions
 from ..notebook_manager import NotebookManager
 from ..kaggle_runner import KaggleRunner, PreflightError, empty_usage, quota_info
+from ..scheduler import JobQueue
 from ..storage import StorageEngine
+from ..worker import worker_status
 
 
 class ApiDispatcher:
@@ -66,6 +68,9 @@ class ApiDispatcher:
 
             elif resource == "runs":
                 return self._handle_runs(method, clean_path[2:], query, body_data or {})
+
+            elif resource == "queue":
+                return self._handle_queue(method, clean_path[2:], query, body_data or {})
 
             return 404, {"error": f"Unknown API endpoint: /{'/'.join(clean_path)}"}
 
@@ -128,6 +133,7 @@ class ApiDispatcher:
             "staging_dir": str(self.notebook_manager.staging_dir),
             "notebooks_dir": str(self.notebook_manager.notebooks_dir),
             "outputs_dir": str(self.runner.outputs_dir),
+            "worker": worker_status(self.storage.base_dir),
         }
 
     # -------------------------------------------------------------------------
@@ -321,6 +327,100 @@ class ApiDispatcher:
         except Exception as e:
             return 400, {"error": f"Failed to parse notebook: {e}"}
 
+    @staticmethod
+    def _sources(body: dict[str, Any], key: str) -> list[str]:
+        value = body.get(key) or []
+        if isinstance(value, str):
+            value = value.split(",")
+        if not isinstance(value, list):
+            raise ValueError(f"'{key}' must be a list of strings")
+        return [str(v).strip() for v in value if str(v).strip()]
+
+    def _run_options(self, body: dict[str, Any]) -> tuple[RunOptions, int | None]:
+        """RunOptions and the run-time cap (seconds) from a POST /api/runs or /api/queue body."""
+        # Kernel run-time cap on Kaggle (`kernels push -t`). Empty -> 12h session limit.
+        max_hours = body.get("max_runtime_hours")
+        max_runtime = int(float(max_hours) * 3600) if max_hours not in (None, "") else None
+        options = RunOptions(
+            notebook=body.get("notebook"),
+            account_id=body.get("account_id"),
+            title=body.get("title"),
+            slug=body.get("slug"),
+            accelerator=body.get("accelerator", "NvidiaTeslaT4"),
+            enable_gpu=bool(body.get("enable_gpu", True)),
+            enable_internet=bool(body.get("enable_internet", True)),
+            dataset_sources=self._sources(body, "dataset_sources"),
+            competition_sources=self._sources(body, "competition_sources"),
+            kernel_sources=self._sources(body, "kernel_sources"),
+            model_sources=self._sources(body, "model_sources"),
+            auto_download=bool(body.get("auto_download", True)),
+            strip_outputs=bool(body.get("strip_outputs", False)),
+            force=bool(body.get("force", False)),
+        )
+        return options, max_runtime
+
+    # -------------------------------------------------------------------------
+    # /api/queue
+    # -------------------------------------------------------------------------
+    def _handle_queue(
+        self,
+        method: str,
+        sub_path: list[str],
+        query: dict[str, list[str]],
+        body: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        queue = JobQueue(self.runner)
+        if not sub_path:
+            if method == "GET":
+                include_all = query.get("all", ["false"])[0].lower() in ("true", "1")
+                return 200, {
+                    "items": [queue.public(i) for i in queue.list(include_finished=include_all)],
+                    "counts": queue.counts(),
+                    "worker": worker_status(self.storage.base_dir),
+                }
+            if method == "POST":
+                if not body.get("notebook"):
+                    return 400, {"error": "Missing 'notebook' parameter"}
+                options, max_runtime = self._run_options(body)
+                after = body.get("depends_on") or body.get("after") or []
+                if isinstance(after, str):
+                    after = [after]
+                try:
+                    item = queue.add(
+                        options,
+                        depends_on=[str(a) for a in after],
+                        on_failure=str(body.get("on_failure", "stop")),
+                        priority=int(body.get("priority", 0) or 0),
+                        attach_outputs=bool(body.get("attach_outputs", False)),
+                        max_runtime=max_runtime,
+                    )
+                except PreflightError as e:
+                    return 409, {"error": str(e), "preflight": e.checks}
+                except FileNotFoundError as e:
+                    return 404, {"error": str(e)}
+                return 201, {"success": True, "item": queue.public(item)}
+            if method == "DELETE":
+                return 200, {"success": True,
+                             **queue.clear(pending=query.get("pending", ["false"])[0].lower()
+                                           in ("true", "1"))}
+            return 405, {"error": "Method Not Allowed"}
+
+        item_id = sub_path[0]
+        if len(sub_path) == 1 and method == "GET":
+            item = queue.get(item_id)
+            if not item:
+                return 404, {"error": f"Queue item '{item_id}' not found"}
+            return 200, {"item": queue.public(item)}
+        if len(sub_path) == 1 and method == "DELETE":
+            try:
+                item = queue.cancel(item_id)
+            except LookupError as e:
+                return 404, {"error": str(e)}
+            except ValueError as e:
+                return 409, {"error": str(e)}
+            return 200, {"success": True, "item": queue.public(item)}
+        return 404, {"error": "Endpoint Not Found"}
+
     # -------------------------------------------------------------------------
     # /api/runs
     # -------------------------------------------------------------------------
@@ -346,33 +446,8 @@ class ApiDispatcher:
                 if not notebook:
                     return 400, {"error": "Missing 'notebook' parameter"}
 
-                account_id = body.get("account_id")
-                title = body.get("title")
-                slug = body.get("slug")
-                accelerator = body.get("accelerator", "NvidiaTeslaT4")
-                enable_gpu = bool(body.get("enable_gpu", True))
-                enable_internet = bool(body.get("enable_internet", True))
-                auto_download = bool(body.get("auto_download", True))
-                # Kernel run-time cap on Kaggle (`kernels push -t`). Empty -> 12h session limit.
-                max_hours = body.get("max_runtime_hours")
-                max_runtime = int(float(max_hours) * 3600) if max_hours not in (None, "") else None
-                dataset_sources = body.get("dataset_sources", [])
-                if isinstance(dataset_sources, str):
-                    dataset_sources = [d.strip() for d in dataset_sources.split(",") if d.strip()]
-
-                options = RunOptions(
-                    notebook=notebook,
-                    account_id=account_id,
-                    title=title,
-                    slug=slug,
-                    accelerator=accelerator,
-                    enable_gpu=enable_gpu,
-                    enable_internet=enable_internet,
-                    dataset_sources=dataset_sources,
-                    auto_download=auto_download,
-                    strip_outputs=bool(body.get("strip_outputs", False)),
-                    force=bool(body.get("force", False)),
-                )
+                options, max_runtime = self._run_options(body)
+                accelerator, auto_download = options.accelerator, options.auto_download
 
                 # Resolve the account ("auto" picks one), run preflight checks, stage.
                 try:
@@ -383,8 +458,10 @@ class ApiDispatcher:
                 # Push directly
                 job = self.runner.push_job(job.id, accelerator=accelerator, timeout=max_runtime)
 
-                # If auto-download is requested, start background watcher
-                if auto_download and job.status != JobStatus.ERROR:
+                # A worker (in this server or `kfleet worker`) polls and downloads
+                # every pushed job. Without one, watch this job in a thread.
+                if (auto_download and job.status != JobStatus.ERROR
+                        and not worker_status(self.storage.base_dir)["running"]):
                     self.runner.run_job_async(job.id, auto_download=True, poll_interval=10)
 
                 return 201, {"success": True, "job": job.to_dict()}

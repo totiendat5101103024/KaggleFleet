@@ -161,6 +161,9 @@ class JobRecord:
     last_log_snippet: str | None = None
     auto_routed: bool = False              # account picked by `--account auto`
     preflight_warnings: list[str] = field(default_factory=list)
+    auto_download: bool = False            # let `kfleet worker` / `kfleet serve` fetch outputs
+    download_dir: str | None = None        # where outputs go when downloaded unattended
+    queue_item_id: str | None = None       # set when the job was started from `kfleet queue`
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -194,4 +197,64 @@ class JobRecord:
             last_log_snippet=data.get("last_log_snippet"),
             auto_routed=bool(data.get("auto_routed", False)),
             preflight_warnings=list(data.get("preflight_warnings") or []),
+            auto_download=bool(data.get("auto_download", False)),
+            download_dir=data.get("download_dir"),
+            queue_item_id=data.get("queue_item_id"),
+        )
+
+
+class QueueState:
+    PENDING = "PENDING"            # waiting for dependencies, a free session or a retry
+    DISPATCHING = "DISPATCHING"    # a worker claimed it and is pushing it right now
+    DISPATCHED = "DISPATCHED"      # pushed; `job_id` tracks the Kaggle run
+    FAILED = "FAILED"              # could not be pushed (see `last_error`)
+    SKIPPED = "SKIPPED"            # a dependency failed and `on_failure` is "stop"
+    CANCELLED = "CANCELLED"        # cancelled before it was pushed
+
+    OPEN = (PENDING, DISPATCHING)
+
+
+@dataclass
+class QueueItem:
+    """A notebook run waiting in `queue.json` for `kfleet worker` to push it."""
+
+    id: str
+    options: dict[str, Any]                 # RunOptions.to_dict(); account_id may be "auto"
+    depends_on: list[str] = field(default_factory=list)   # queue item ids or job ids
+    on_failure: str = "stop"                # "stop" | "continue" when a dependency fails
+    priority: int = 0                       # higher runs first
+    attach_outputs: bool = False            # attach dependencies' outputs as kernel sources
+    max_runtime: int | None = None          # `kernels push -t`
+    state: str = QueueState.PENDING
+    job_id: str | None = None
+    attempts: int = 0
+    next_attempt_at: str | None = None
+    last_error: str | None = None
+    attempt_job_ids: list[str] = field(default_factory=list)
+    claimed_by: str | None = None
+    created_at: str = field(default_factory=utc_now_iso)
+    updated_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> QueueItem:
+        return cls(
+            id=data.get("id", ""),
+            options=dict(data.get("options") or {}),
+            depends_on=list(data.get("depends_on") or []),
+            on_failure=data.get("on_failure", "stop"),
+            priority=int(data.get("priority", 0) or 0),
+            attach_outputs=bool(data.get("attach_outputs", False)),
+            max_runtime=data.get("max_runtime"),
+            state=data.get("state", QueueState.PENDING),
+            job_id=data.get("job_id"),
+            attempts=int(data.get("attempts", 0) or 0),
+            next_attempt_at=data.get("next_attempt_at"),
+            last_error=data.get("last_error"),
+            attempt_job_ids=list(data.get("attempt_job_ids") or []),
+            claimed_by=data.get("claimed_by"),
+            created_at=data.get("created_at") or utc_now_iso(),
+            updated_at=data.get("updated_at"),
         )

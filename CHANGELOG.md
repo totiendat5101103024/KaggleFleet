@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `kfleet worker`: a background loop that polls every queued or running job (including ones pushed by
+  earlier processes), downloads outputs of finished runs, sends notifications and pushes queued runs.
+  One worker per state directory (`worker.lock`), with a heartbeat in `worker.json`. `--once` runs a
+  single pass for cron. `kfleet worker status`, `kfleet doctor` and `GET /api/status` report it.
+- `kfleet serve` runs the same worker loop unless a separate worker is running (`--no-worker` turns it off).
+- A persistent run queue: `kfleet queue add|list|cancel|clear` and `GET/POST/DELETE /api/queue`, with
+  `--after` dependencies, `--on-failure stop|continue`, `--priority` and `--attach-outputs`. The
+  dispatcher keeps each account under 2 active runs, retries pushes Kaggle turns down for temporary
+  reasons with exponential backoff, waits for the quota reset when quota is used up, and never retries a
+  push whose outcome is unknown.
+- Jobs record `auto_download`, `download_dir` and `queue_item_id`.
+
+### Changed
+- `run push` without `--watch` now records whether outputs should be downloaded (`--no-download` to opt
+  out), so a running worker downloads them when the run completes.
+- `POST /api/runs` no longer starts a per-job watcher thread when a worker is running.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

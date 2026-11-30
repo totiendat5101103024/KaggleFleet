@@ -33,6 +33,7 @@ class StorageEngine:
         self.base_dir = Path(base_dir or config.KAGGLE_FLEET_DIR).resolve()
         self.accounts_file = self.base_dir / "accounts.json"
         self.jobs_file = self.base_dir / "jobs.json"
+        self.queue_file = self.base_dir / "queue.json"
         self._lock = threading.RLock()
         self._depth = 0
         self._lock_fh: Any = None
@@ -130,3 +131,13 @@ class StorageEngine:
         """Save jobs document atomically with 0600 permissions."""
         with self._lock:
             self._atomic_write(self.jobs_file, data, mode=0o600)
+
+    def load_queue(self) -> dict[str, Any]:
+        """Load the run queue document (see `kaggle_fleet.scheduler`)."""
+        with self._lock:
+            return self._safe_read(self.queue_file, lambda: {"items": []})
+
+    def save_queue(self, data: dict[str, Any]) -> None:
+        """Save the run queue atomically with 0600 permissions."""
+        with self._lock:
+            self._atomic_write(self.queue_file, data, mode=0o600)

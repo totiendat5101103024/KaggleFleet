@@ -18,12 +18,14 @@ To give an agent in *your* research repo this guidance, add a line like this to 
 1. **Always pass `--json`** and parse stdout. A non-zero exit code means failure, and stdout then holds `{"error": "..."}`.
 2. **Every `run push` starts a new run on Kaggle and uses real GPU quota** that belongs to a human
    co-author. Push only when the user asked for a run. Never push again just to "retry" a status check,
-   and never push in a loop.
+   and never push in a loop. `queue add` is the same: each item becomes a push once a worker runs, so
+   queue only what the user asked for, and don't re-queue a `FAILED` item without asking.
 3. **Never add, remove or switch accounts unless the user asks.** Account sign-in needs a human in a browser.
 4. **Never print, log or commit credentials.** `kfleet` itself never prints secrets. Do not read
    `~/.kaggle_fleet/accounts.json` or anything under `~/.kaggle_fleet/envs/`.
-5. Don't start `kfleet serve` unless asked, because it is a long-running process meant for humans.
-   Don't change notification settings (`kfleet notify ...`) unless asked.
+5. Don't start `kfleet serve` or `kfleet worker` unless asked, because they are long-running processes
+   meant for humans. Check for one with `kfleet worker status --json`. Don't change notification settings
+   (`kfleet notify ...`) unless asked.
 6. Each account belongs to a real person. Do not suggest creating extra Kaggle accounts to get more quota.
 
 ### Workflow
@@ -52,6 +54,10 @@ kfleet run logs <job_id> --json
 kfleet report usage --json
 ```
 
+If a worker is running (`kfleet worker status --json` shows `"running": true`), it polls runs and
+downloads outputs by itself, so a job may already be `DOWNLOADED` when you look. `run status` is still
+fine to call; it just refreshes the same record.
+
 `<job_id>` can also be the kernel slug (for example `nb-02-train`). If you leave it out, the most
 recent job is used.
 
@@ -64,6 +70,32 @@ Kaggle allows only a couple of concurrent GPU sessions per account.
 `usage` is an **estimate** from jobs launched through KaggleFleet, counted since the last weekly reset
 (`quota_window_start`; the next one is `quota_reset_at`). Kaggle's quota page is authoritative.
 GPU and TPU quotas are separate (`usage.gpu_hours`, `usage.tpu_hours`).
+
+### Queueing runs
+
+Use the queue when the user wants runs started later or in order (for example "train after data prep
+finishes"). Queuing uses no quota; a running worker (`kfleet worker` or `kfleet serve`) pushes each item.
+
+```bash
+kfleet queue add 00_prep.ipynb --account alice --json            # returns item.id (q_...)
+kfleet queue add 02_train.ipynb --after <item_or_job_id> --attach-outputs --json
+kfleet queue list --json        # items with state, job_id, job_status, last_error; plus worker status
+kfleet queue cancel <item_id> --json                              # PENDING items only
+```
+
+`queue add` accepts the same flags as `run push` (and runs the notebook preflight checks right away), plus
+`--after ID` (repeatable), `--on-failure stop|continue`, `--priority N` and `--attach-outputs` (attach the
+dependencies' outputs; runs on the dependencies' account). If `notes` says no worker is running, tell the
+user the item won't start until they start one.
+
+| Item state | Meaning |
+|---|---|
+| `PENDING` | Waiting for dependencies, a free session, quota, or a retry. `last_error` says which. |
+| `DISPATCHING` | Being pushed right now |
+| `DISPATCHED` | Pushed. Follow `job_id` with `run status`. |
+| `FAILED` | Could not be pushed (`last_error`). Ask the user before queueing it again. |
+| `SKIPPED` | A dependency failed and `on_failure` was `stop` |
+| `CANCELLED` | Cancelled before it was pushed |
 
 ### Job status values
 
@@ -102,6 +134,16 @@ Use a different account or wait. Don't loop.
                   "status": "valid", "active": true, "auth_type": "oauth_token",
                   "usage": { "gpu_hours": 3.2, "tpu_hours": 0.0, "active_jobs": 1 }, "credentials": {} } ] }
 
+// kfleet queue add|cancel <...> --json   (list returns "items": [...], "counts", "worker")
+{ "success": true,
+  "item": { "id": "q_20261130_101500_nb-02-train_7c1d", "state": "PENDING", "job_id": null,
+            "depends_on": ["q_20261130_101200_nb-00-data-p_3f2a"], "on_failure": "stop",
+            "priority": 0, "attach_outputs": true, "attempts": 0, "next_attempt_at": null,
+            "last_error": "waiting for queued q_20261130_101200_nb-00-data-p_3f2a",
+            "notebook": "/home/me/project/notebooks/02_train.ipynb", "account": "auto",
+            "job_status": null, "job_username": null },
+  "notes": [] }
+
 // any failure (exit code 1)
 { "error": "Job 'nope' not found in local history." }
 ```
@@ -127,4 +169,7 @@ Use a different account or wait. Don't loop.
   - `account_manager.get_env_for_account` / `_ensure_private_home`: per-account isolation
   - `server/http_server.py` `_api_request_allowed`: cross-site and DNS-rebinding protection
   - `server/api_handlers.py` `_public`: secrets must never reach the browser
+  - `scheduler.py` dispatch: never push a queue item twice (claim before push; an unknown push outcome is
+    `FAILED`, never retried) and never exceed `MAX_ACCELERATOR_SESSIONS` per account
+  - `worker.py`: one worker per state dir (`worker.lock`); state files stay `0600`
 - Every new CLI command needs a `--json` output path that goes through `emit()` / `fail()` in `cli.py`.

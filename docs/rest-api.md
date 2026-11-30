@@ -15,7 +15,7 @@ Account objects never include credentials: `credentials` is always `{}`.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/status` | Version, Kaggle CLI info, active account, counts, notebook/output/staging dirs |
+| GET | `/api/status` | Version, Kaggle CLI info, active account, counts, notebook/output/staging dirs, and `worker` (`running`, `pid`, `owner`, `heartbeat_at`, `heartbeat_age_seconds`, `stale`, `last_tick`) |
 
 ## Accounts
 
@@ -69,7 +69,8 @@ Account objects never include credentials: `credentials` is always `{}`.
 }
 ```
 
-It returns `201 {"success": true, "job": {...}}`. If Kaggle rejects the push, the job comes back with
+It returns `201 {"success": true, "job": {...}}`. The background worker (in `kfleet serve`, or a separate
+`kfleet worker`) then polls the run and, if `auto_download` is set, downloads its outputs. If Kaggle rejects the push, the job comes back with
 `"status": "ERROR"` and an `error_message`.
 
 `"account_id": "auto"` lets the server pick the account: valid, fewer than 2 active runs, and the most
@@ -80,3 +81,32 @@ Preflight checks run before anything is pushed. If one fails, the response is
 quota is used. The codes are `notebook_invalid`, `no_code`, `account_invalid`, `account_busy`,
 `quota_exhausted`, plus the warnings `quota_low` and `large_outputs`. Send `"force": true` to push anyway.
 Warnings and forced checks are returned in `job.preflight_warnings`.
+
+## Queue
+
+Queued runs are pushed by the background worker when their dependencies have finished and their account
+has a free session. See the README's "Queue and background worker" section for the rules.
+
+| Method | Path | Body / query | Description |
+|---|---|---|---|
+| GET | `/api/queue` | `?all=1` | Pending items (all items with `all=1`), `counts` per state, and `worker` status |
+| POST | `/api/queue` | see below | Queue a run. Nothing is pushed yet. |
+| DELETE | `/api/queue` | `?pending=1` | Remove finished items; with `pending=1` also cancel pending ones |
+| GET | `/api/queue/:id` | | One item |
+| DELETE | `/api/queue/:id` | | Cancel a `PENDING` item (`409` if it was already pushed) |
+
+`POST /api/queue` takes the same body as `POST /api/runs` plus:
+
+```jsonc
+{
+  "notebook": "02_train.ipynb",
+  "account_id": "auto",
+  "depends_on": ["q_20261130_101200_nb-00-data-p_3f2a"],   // queue item ids or job ids / slugs
+  "on_failure": "stop",          // or "continue"
+  "priority": 0,
+  "attach_outputs": true         // attach dependencies' outputs; runs on their account
+}
+```
+
+It returns `201 {"success": true, "item": {...}}`. Notebook preflight failures return `409` with
+`preflight`, an unknown notebook `404`, and an unknown account or dependency `400`.

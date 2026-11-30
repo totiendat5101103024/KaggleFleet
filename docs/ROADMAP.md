@@ -78,6 +78,8 @@ Ship these first as small, independent PRs. Each gives immediate value on its ow
 
 ## Phase 2: Core Automation Engine
 
+> **Status: implemented** (see `CHANGELOG.md`, *Unreleased*).
+
 These two items turn KaggleFleet from a single-run launcher into an unattended execution manager.
 
 ### 5. Headless Background Worker (`kfleet worker`) & Restart Recovery

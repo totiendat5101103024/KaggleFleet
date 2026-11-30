@@ -29,6 +29,7 @@ from ..notebook_manager import NotebookManager
 from ..kaggle_runner import KaggleRunner
 from ..notifications import get_notifier
 from ..storage import StorageEngine
+from ..worker import FleetWorker, WorkerBusyError
 
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -232,6 +233,7 @@ class KaggleFleetServer:
         notebooks_dir: str | Path | None = None,
         outputs_dir: str | Path | None = None,
         allowed_hosts: list[str] | None = None,
+        background_worker: bool = False,
     ) -> None:
         self.host = host
         self.port = port
@@ -271,6 +273,19 @@ class KaggleFleetServer:
         self._server_thread: threading.Thread | None = None
         self._is_running = False
 
+        # The worker loop (polling, unattended downloads, queue dispatch) runs
+        # here unless a separate `kfleet worker` already owns this state dir.
+        self.worker: FleetWorker | None = None
+        self.worker_note = "disabled"
+        if background_worker:
+            worker = FleetWorker(self.runner, owner="serve",
+                                 log=lambda msg: print(f"[worker] {msg}", flush=True))
+            try:
+                worker.start_background()
+                self.worker, self.worker_note = worker, "running in this server"
+            except WorkerBusyError:
+                self.worker_note = "a separate `kfleet worker` is handling runs"
+
     def start_background(self) -> None:
         """Starts server in a background daemon thread (useful for testing & embeddings)."""
         if self._is_running:
@@ -297,6 +312,11 @@ class KaggleFleetServer:
             self.httpd.server_close()
             if self._server_thread and self._server_thread.is_alive():
                 self._server_thread.join(timeout=2)
+        if self.worker is not None:
+            self.worker.stop()
+            self.worker.join(timeout=5)
+            self.worker.release()
+            self.worker = None
 
 
 def run_server(
@@ -306,15 +326,18 @@ def run_server(
     notebooks_dir: str | Path | None = None,
     outputs_dir: str | Path | None = None,
     allowed_hosts: list[str] | None = None,
+    background_worker: bool = True,
 ) -> int:
     """CLI runner helper for serving the web dashboard."""
     server = KaggleFleetServer(host=host, port=port, notebooks_dir=notebooks_dir,
-                               outputs_dir=outputs_dir, allowed_hosts=allowed_hosts)
+                               outputs_dir=outputs_dir, allowed_hosts=allowed_hosts,
+                               background_worker=background_worker)
     shown_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     url = f"http://{shown_host}:{server.server_port}"
     print(f"\n KaggleFleet web panel is running at: {url}")
     print(f" Notebooks: {server.notebook_manager.notebooks_dir}")
     print(f" Outputs:   {server.runner.outputs_dir}")
+    print(f" Worker:    {server.worker_note}")
     if server.is_exposed:
         print("\n WARNING: the panel has no authentication and is listening on a non-loopback")
         print(" address. Anyone who can reach this port can use every configured Kaggle")

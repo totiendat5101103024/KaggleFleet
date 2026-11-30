@@ -192,7 +192,7 @@ kfleet run push 02_train.ipynb \
 | `--dataset`, `--competition`, `--kernel-source`, `--model` | Attach Kaggle inputs. Each flag can be repeated. |
 | `--title`, `--slug` | Override the kernel title and slug, which are derived from the notebook by default |
 | `--max-runtime SECONDS` | Ask Kaggle to stop the kernel after this long. The default is Kaggle's own session limit. |
-| `--watch`, `-w` | Wait for completion, then download outputs (turn this off with `--no-download`) |
+| `--watch`, `-w` | Wait for completion, then download outputs (turn this off with `--no-download`). Without `--watch`, a running `kfleet worker` or `kfleet serve` downloads them. |
 | `--timeout SECONDS` | How long `--watch` waits. The kernel itself is not affected. |
 | `--strip-outputs` | Upload a copy of the notebook without saved cell outputs. Your file is not changed. |
 | `--force` | Push even when preflight checks fail (see below) |
@@ -214,6 +214,52 @@ carries more than 1 MB of saved outputs. `--force` pushes anyway. Usage is estim
 own job history, so if a run that already finished still shows as active, refresh it with
 `kfleet run status <job>`.
 
+## Queue and background worker
+
+`kfleet worker` keeps an eye on your runs so you don't have to keep a terminal watching them. Every
+60 seconds it polls each run that is queued or running on Kaggle, downloads the outputs of runs that
+finish (unless they were pushed with `--no-download`), sends notifications, and pushes queued runs whose
+turn has come. Because it reads the job history on startup, it picks up runs pushed by earlier commands or
+by a previous worker that was stopped.
+
+```bash
+kfleet worker                     # foreground; run it in tmux or as a systemd --user / launchd service
+kfleet worker --once              # a single pass, for cron
+kfleet worker status              # is one running?
+```
+
+Only one worker runs per state directory. `kfleet serve` runs the same loop inside the server
+(`--no-worker` turns that off) unless a separate `kfleet worker` is already running.
+`kfleet doctor` and `GET /api/status` report whether a worker is alive.
+
+The **queue** holds runs to start later. Queuing uses no quota; the worker pushes each item when its
+dependencies have finished and its account has a free session (Kaggle allows 2 per account):
+
+```bash
+kfleet queue add 00_data_prep.ipynb --account alice
+kfleet queue add 02_train.ipynb --after q_20261130_101500_nb-00-data-p_3f2a --attach-outputs
+kfleet queue add 03_train.ipynb --account auto --priority 5
+kfleet queue list                  # --all includes finished items
+kfleet queue cancel <item>         # pending items only
+kfleet queue clear                 # drop finished items (--pending also cancels pending ones)
+```
+
+`queue add` takes the same options as `run push`, plus:
+
+| Option | Meaning |
+|---|---|
+| `--after ID` | Start only after this queue item or job (id or kernel slug) is `COMPLETE` or `DOWNLOADED`. Repeatable. |
+| `--on-failure stop\|continue` | If a dependency fails, skip this item (`stop`, the default) or run it anyway |
+| `--priority N` | Higher numbers are pushed first (default 0) |
+| `--attach-outputs` | Attach the dependencies' outputs as kernel sources. The item then runs on the same account as its dependencies, because private kernels can't be read from another account. |
+
+The queue is careful with quota. An account never gets more than 2 active runs from it. If Kaggle
+turns a push down for a temporary reason (session limit, rate limit), the item goes back to waiting and
+is retried with growing delays, from 2 minutes up to 1 hour, at most 8 times. If the estimated weekly
+quota is used up, the item waits for the reset. If a push fails in a way that leaves it unclear whether
+Kaggle started the run (a timeout, or the worker being killed mid-push), the item is marked `FAILED` and
+is never pushed again automatically. Check kaggle.com before queueing it again.
+
 ## Notifications
 
 KaggleFleet can tell you when a run finishes or fails, through Telegram, a webhook (Slack, Discord or
@@ -232,8 +278,10 @@ Settings are stored in `~/.kaggle_fleet/notifications.json` (mode `0600`). For T
 set `KAGGLE_FLEET_TELEGRAM_BOT_TOKEN` and `KAGGLE_FLEET_TELEGRAM_CHAT_ID`. Credentials that appear in
 error text are masked before a message is sent.
 
-There is no background daemon yet, so notifications are sent only by a `kfleet` process that notices
-the change: `run push --watch`, `run status`, or a running `kfleet serve`.
+Notifications are sent by the `kfleet` process that notices a change: `kfleet worker`, `kfleet serve`,
+`run push --watch` or `run status`. Run a worker to get them without watching. The worker also sends
+`QUEUE_EMPTY` once every queued run has been started and has finished, and an `ERROR` when a queued run
+can't be started.
 
 ## Usage reports
 
@@ -337,7 +385,9 @@ kfleet [--json] [--notebooks-dir DIR] [--outputs-dir DIR] <command>
 account   list | add | add-oauth | login | switch | test | remove | import
 notebook  list | inspect <notebook>
 run       push <notebook> | list | status [job] | logs [job] | download [job]
-serve     [--host] [--port] [--open] [--allow-host HOST]
+queue     add <notebook> [--after ID] [--on-failure] [--priority] | list | cancel <item> | clear
+worker    [--interval SECONDS] [--once] [--no-download] [--no-dispatch] | status
+serve     [--host] [--port] [--open] [--allow-host HOST] [--no-worker]
 doctor
 notify    status | telegram | webhook <url> | command <cmd> | events <EVENT...> | remove <channel> | test
 report    usage [--since] [--format md|html|csv|json] [-o FILE]
@@ -349,7 +399,7 @@ Run `kfleet <command> <subcommand> --help` for every option.
 ## Limitations
 
 - **The GPU hours shown are estimates.** They count only runs launched through KaggleFleet, and a run's end time is when KaggleFleet noticed it finished. Kaggle's own quota page is authoritative.
-- **Status is polled.** Status comes from `kaggle kernels status`, so runs are refreshed while you watch them (CLI `--watch` or the web panel) or when you ask (`run status`).
+- **Status is polled.** Status comes from `kaggle kernels status`, so runs are refreshed only while a `kfleet worker` or `kfleet serve` is running, while you watch them (`--watch`), or when you ask (`run status`).
 - **Kernels cannot be cancelled from here** because the Kaggle CLI does not support it. Stop a run on kaggle.com.
 - **Linux and macOS only** (symlink-based sandboxes). On Windows, use WSL.
 

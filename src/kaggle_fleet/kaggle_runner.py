@@ -401,7 +401,7 @@ class KaggleRunner:
             doc["jobs"] = jobs_list
             self.storage.save_jobs(doc)
 
-    def submit_job(self, options: RunOptions) -> JobRecord:
+    def submit_job(self, options: RunOptions, queue_item_id: str | None = None) -> JobRecord:
         """
         Resolve the account, run preflight checks, prepare the staging
         directory and register a new queued job.
@@ -452,6 +452,9 @@ class KaggleRunner:
             created_at=utc_now_iso(),
             auto_routed=auto_routed,
             preflight_warnings=[c["message"] for c in checks],
+            auto_download=options.auto_download,
+            download_dir=str(self.outputs_dir / slug),
+            queue_item_id=queue_item_id,
         )
 
         self.save_job(job)
@@ -462,13 +465,15 @@ class KaggleRunner:
         job_id: str,
         timeout: int | None = None,
         accelerator: str | None = None,
+        notify_rejection: bool = True,
     ) -> JobRecord:
         """
         Push prepared staging directory to Kaggle via `kaggle kernels push`.
 
         `timeout` is passed as `kernels push -t`, which is the kernel's maximum
         RUN TIME on Kaggle, not a network timeout. It is omitted unless given,
-        so runs get Kaggle's full session limit (12h).
+        so runs get Kaggle's full session limit (12h). The queue passes
+        `notify_rejection=False` because it retries or reports rejections itself.
         """
         job = self.get_job(job_id)
         if not job:
@@ -508,7 +513,8 @@ class KaggleRunner:
                 job.exit_code = proc.returncode
                 job.error_message = stderr or stdout
                 job.last_log_snippet = stderr or stdout
-                self._notify("ERROR", job, f"Kaggle rejected the push: {job.error_message}")
+                if notify_rejection:
+                    self._notify("ERROR", job, f"Kaggle rejected the push: {job.error_message}")
 
         except Exception as e:
             job.status = JobStatus.ERROR

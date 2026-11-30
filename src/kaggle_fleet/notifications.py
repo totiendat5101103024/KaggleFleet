@@ -12,9 +12,9 @@ Security rules:
     only view that may reach `--json`, stdout, logs or `/api/*`.
   * Message text is passed through `redact()` before it leaves the machine, so
     an error snippet that happens to contain a key or token is masked.
-  * Notifications are fired by the process that observes a job change (`--watch`,
-    `kfleet run status`, `kfleet serve`). Nothing is sent while no such process
-    runs.
+  * Notifications are fired by the process that observes a job change
+    (`kfleet worker`, `kfleet serve`, `--watch`, `kfleet run status`). Nothing is
+    sent while no such process runs.
 """
 
 from __future__ import annotations
