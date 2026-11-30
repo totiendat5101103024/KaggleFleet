@@ -768,6 +768,20 @@ def cmd_queue_cancel(args: argparse.Namespace, runner: KaggleRunner) -> int:
     return 0
 
 
+def cmd_queue_priority(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .scheduler import JobQueue
+
+    queue = JobQueue(runner)
+    try:
+        item = queue.set_priority(args.item, args.priority)
+    except (LookupError, ValueError) as e:
+        return fail(args, "", e)
+    if args.json:
+        return emit({"success": True, "item": queue.public(item)})
+    print(f"{Style.GREEN}[+] Priority of {item.id} set to {item.priority}{Style.RESET}")
+    return 0
+
+
 def cmd_queue_clear(args: argparse.Namespace, runner: KaggleRunner) -> int:
     from .scheduler import JobQueue
 
@@ -999,7 +1013,8 @@ def cmd_worker(args: argparse.Namespace, runner: KaggleRunner) -> int:
     log = (lambda msg: None) if args.json else (
         lambda msg: print(f"{Style.DIM}{now_ts()}{Style.RESET} {msg}", flush=True))
     worker = FleetWorker(runner, interval=args.interval, auto_download=args.auto_download,
-                         dispatch=not args.no_dispatch, owner="worker", log=log)
+                         dispatch=not args.no_dispatch, owner="worker", log=log,
+                         watchdog=not args.no_watchdog)
     try:
         worker.start()
     except WorkerBusyError as e:
@@ -1135,6 +1150,149 @@ def cmd_report_usage(args: argparse.Namespace, runner: KaggleRunner) -> int:
     return 0
 
 
+def _write_or_print(args: argparse.Namespace, text: str, fmt: str, data: dict[str, Any],
+                    out: Path | None, what: str) -> int:
+    if out is not None:
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+        except OSError as e:
+            return fail(args, "Could not write report", e)
+        if args.json:
+            return emit({"success": True, "output_file": str(out), "format": fmt, "report": data})
+        print(f"{Style.GREEN}[+] {what} written to:{Style.RESET} {out}")
+        return 0
+    if args.json:
+        return emit({"success": True, "format": fmt, "report": data,
+                     **({"rendered": text} if fmt != "json" else {})})
+    print(text, end="" if text.endswith("\n") else "\n")
+    return 0
+
+
+def _send_report(args: argparse.Namespace, runner: KaggleRunner, message: str,
+                 job: Any = None) -> list[dict[str, Any]]:
+    from .notifications import NotificationEvent
+
+    if not runner.notifier:
+        raise ValueError("No notification channel is configured (see `kfleet notify`).")
+    return runner.notifier.send(NotificationEvent(
+        event_type="RUN_REPORT", message=message,
+        job_id=job.id if job else None, kernel_slug=job.kernel_slug if job else None,
+        username=job.username if job else None,
+        kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}" if job else None), force=True)
+
+
+def cmd_report_run(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .run_reports import build_run_report, find_job, render_run_report, summary_text
+
+    job = find_job(runner, args.job)
+    if job is None:
+        return fail(args, "", f"Job '{args.job}' not found in local history." if args.job
+                    else "No jobs recorded yet.")
+    logs = None
+    if args.fetch_logs:
+        try:
+            logs = runner.get_logs(job.id)
+        except ValueError as e:
+            return fail(args, "Could not fetch logs", e)
+        job = runner.get_job(job.id) or job
+    data = build_run_report(runner, job, logs=logs)
+    fmt = args.format or ("json" if args.json else "md")
+    out = Path(args.output).expanduser().resolve() if args.output else None
+    text = render_run_report(data, fmt, link_base=out.parent if out else None)
+    if args.send:
+        try:
+            data["sent"] = _send_report(args, runner, summary_text(data), job)
+        except ValueError as e:
+            return fail(args, "", e)
+        if not args.json:
+            ok = all(r.get("ok") for r in data["sent"])
+            print(f"{Style.GREEN if ok else Style.YELLOW}[{'+' if ok else '!'}] Summary sent to "
+                  f"{len(data['sent'])} channel(s){Style.RESET}", file=sys.stderr)
+    return _write_or_print(args, text, fmt, data, out, "Run report")
+
+
+def cmd_report_compare(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .run_reports import build_compare_report, find_job, render_run_report
+
+    jobs = []
+    for ref in args.jobs:
+        job = find_job(runner, ref)
+        if job is None:
+            return fail(args, "", f"Job '{ref}' not found in local history.")
+        if job.id not in [j.id for j in jobs]:
+            jobs.append(job)
+    if len(jobs) < 2:
+        return fail(args, "", "Give at least two different jobs to compare.")
+    data = build_compare_report(runner, jobs)
+    fmt = args.format or ("json" if args.json else "md")
+    out = Path(args.output).expanduser().resolve() if args.output else None
+    return _write_or_print(args, render_run_report(data, fmt), fmt, data, out, "Comparison")
+
+
+# -------------------------------------------------------------------------
+# Watchdog Subcommand
+# -------------------------------------------------------------------------
+
+def cmd_watchdog(args: argparse.Namespace, runner: KaggleRunner) -> int:
+    from .watchdog import OpsWatchdog
+
+    wd = OpsWatchdog(runner)
+    sub = getattr(args, "subcommand", None) or "status"
+    try:
+        if sub == "config":
+            if args.auth_every is None and args.digest_before is None:
+                return fail(args, "", "Pass --auth-every HOURS and/or --digest-before HOURS (0 = off).")
+            wd.configure(auth_check_hours=args.auth_every,
+                         digest_hours_before_reset=args.digest_before)
+        elif sub == "check":
+            results = wd.check_accounts(force=True, only=args.account)
+            if args.json:
+                return emit({"success": True, "results": results})
+            for r in results:
+                color = {"valid": Style.GREEN, "invalid": Style.RED}.get(r["result"], Style.YELLOW)
+                note = " (alert sent)" if r["alerted"] else ""
+                print(f"  @{r['username']:<20} {color}{r['result']:<8}{Style.RESET} {r['message']}{note}")
+            return 0
+        elif sub == "digest":
+            if args.send:
+                result = wd.send_digest(force=True)
+                if not result["sent"]:
+                    return fail(args, "", result["reason"])
+            else:
+                result = {"sent": False, **wd.build_digest()}
+            if args.json:
+                return emit({"success": True, **result})
+            print(result["message"])
+            if args.send:
+                print(f"{Style.GREEN}[+] Digest sent{Style.RESET}", file=sys.stderr)
+            return 0
+    except ValueError as e:
+        return fail(args, "", e)
+
+    st = wd.status()
+    if args.json:
+        return emit({"success": True, **st})
+    s = st["settings"]
+    every = f"every {s['auth_check_hours']:g} h" if s["auth_check_hours"] else "off"
+    digest = (f"{s['digest_hours_before_reset']:g} h before the reset"
+              if s["digest_hours_before_reset"] else "off")
+    print(f"\n{Style.BOLD}Watchdog{Style.RESET} (runs inside `kfleet worker` / `kfleet serve`)")
+    print(f"  Sign-in checks: {every}")
+    print(f"  Quota digest:   {digest}; next {st['digest']['next_digest_at'] or '-'}")
+    if not st["notifications_configured"]:
+        print(f"  {Style.YELLOW}No notification channel configured; alerts go nowhere "
+              f"(see `kfleet notify`).{Style.RESET}")
+    if st["accounts"]:
+        rows = [[f"@{a['username']}", a["status"], a["last_result"] or "-",
+                 (a["last_checked_at"] or "-")[:16].replace("T", " "),
+                 (a["last_message"] or "")[:60]] for a in st["accounts"]]
+        print()
+        print(format_table(["Account", "Status", "Last check", "Checked at (UTC)", "Message"], rows))
+    print()
+    return 0
+
+
 # -------------------------------------------------------------------------
 # Serve Subcommand
 # -------------------------------------------------------------------------
@@ -1143,7 +1301,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from .server.http_server import run_server
 
     host = args.host or "127.0.0.1"
-    port = args.port or 8080
+    port = 8080 if args.port is None else args.port
 
     print(f"{Style.BOLD}Starting KaggleFleet web panel on http://{host}:{port}{Style.RESET}")
     try:
@@ -1443,6 +1601,9 @@ def _build_subcommands(subparsers: Any) -> None:
     p_q_ls.add_argument("--all", action="store_true", help="Include dispatched, failed and cancelled items")
     p_q_cancel = _add(q_sub, "cancel", help="Cancel a pending item")
     p_q_cancel.add_argument("item", help="Queue item id")
+    p_q_prio = _add(q_sub, "priority", help="Change a pending item's priority (higher runs first)")
+    p_q_prio.add_argument("item", help="Queue item id")
+    p_q_prio.add_argument("priority", type=int, help="New priority")
     p_q_clear = _add(q_sub, "clear", help="Remove finished items from the queue")
     p_q_clear.add_argument("--pending", action="store_true", help="Also cancel and remove pending items")
 
@@ -1488,6 +1649,8 @@ def _build_subcommands(subparsers: Any) -> None:
     p_wk.add_argument("--no-download", dest="auto_download", action="store_false", default=True,
                       help="Do not download outputs of finished runs")
     p_wk.add_argument("--no-dispatch", action="store_true", help="Do not push queued runs")
+    p_wk.add_argument("--no-watchdog", action="store_true",
+                      help="Do not run the sign-in watchdog or send the quota digest")
     wk_sub = p_wk.add_subparsers(dest="subcommand", help="Worker action")
     _add(wk_sub, "status", help="Is a worker running for this state directory?")
 
@@ -1521,13 +1684,13 @@ def _build_subcommands(subparsers: Any) -> None:
     p_ntf_ev = _add(ntf_sub, "events", help="Choose which events notify")
     p_ntf_ev.add_argument("events", nargs="+", metavar="EVENT",
                           help="COMPLETE DOWNLOADED ERROR CANCELLED QUEUE_EMPTY TOKEN_INVALID "
-                               "PIPELINE_DONE")
+                               "PIPELINE_DONE QUOTA_DIGEST RUN_REPORT")
     p_ntf_rm = _add(ntf_sub, "remove", help="Remove a channel")
     p_ntf_rm.add_argument("channel", choices=["telegram", "webhook", "command"])
     _add(ntf_sub, "test", help="Send a test notification to every channel")
 
     # 7. report
-    p_rep = _add(subparsers, "report", help="Usage and quota reports")
+    p_rep = _add(subparsers, "report", help="Usage, run and comparison reports")
     rep_sub = p_rep.add_subparsers(dest="subcommand", help="Report type")
     p_rep_use = _add(rep_sub, "usage", help="Per-account quota use and job outcomes")
     p_rep_use.add_argument("--since", default="week",
@@ -1536,6 +1699,38 @@ def _build_subcommands(subparsers: Any) -> None:
     p_rep_use.add_argument("--format", "-f", choices=["md", "html", "csv", "json"],
                            help="Output format (default: md, or json with --json)")
     p_rep_use.add_argument("--output", "-o", metavar="FILE", help="Write the report to FILE")
+    p_rep_run = _add(rep_sub, "run", help="Summary of one run: params, metrics, plots, files, logs")
+    p_rep_run.add_argument("job", nargs="?", help="Job id or kernel slug (default: latest job)")
+    p_rep_run.add_argument("--format", "-f", choices=["md", "html", "json"],
+                           help="Output format (default: md, or json with --json). HTML is one "
+                                "self-contained file with plots embedded")
+    p_rep_run.add_argument("--output", "-o", metavar="FILE", help="Write the report to FILE")
+    p_rep_run.add_argument("--fetch-logs", action="store_true",
+                           help="Fetch the full log from Kaggle (one read-only API call) instead of "
+                                "using the last stored snippet")
+    p_rep_run.add_argument("--send", action="store_true",
+                           help="Also send a short text summary to the notification channels")
+    p_rep_cmp = _add(rep_sub, "compare", help="Compare parameters and metrics of several runs")
+    p_rep_cmp.add_argument("jobs", nargs="+", metavar="JOB", help="Job ids or kernel slugs (2 or more)")
+    p_rep_cmp.add_argument("--format", "-f", choices=["md", "html", "json"],
+                           help="Output format (default: md, or json with --json)")
+    p_rep_cmp.add_argument("--output", "-o", metavar="FILE", help="Write the report to FILE")
+
+    # 8. watchdog
+    p_wd = _add(subparsers, "watchdog",
+                help="Sign-in watchdog and weekly quota digest (run by the worker)")
+    wd_sub = p_wd.add_subparsers(dest="subcommand", help="Watchdog action")
+    _add(wd_sub, "status", help="Settings, last sign-in checks and the next digest")
+    p_wd_cfg = _add(wd_sub, "config", help="Change how often checks run")
+    p_wd_cfg.add_argument("--auth-every", type=float, metavar="HOURS",
+                          help="Hours between sign-in checks per account (default 6, 0 = off)")
+    p_wd_cfg.add_argument("--digest-before", type=float, metavar="HOURS",
+                          help="Send the quota digest this many hours before the weekly reset "
+                               "(default 24, 0 = off)")
+    p_wd_chk = _add(wd_sub, "check", help="Check every account's sign-in now (read-only Kaggle calls)")
+    p_wd_chk.add_argument("--account", help="Only this account (id or username)")
+    p_wd_dg = _add(wd_sub, "digest", help="Show the quota digest (--send to send it now)")
+    p_wd_dg.add_argument("--send", action="store_true", help="Send it to the notification channels")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1607,7 +1802,8 @@ def main(argv: list[str] | None = None) -> int:
 
     elif args.command == "queue":
         handlers = {None: cmd_queue_list, "list": cmd_queue_list, "add": cmd_queue_add,
-                    "cancel": cmd_queue_cancel, "clear": cmd_queue_clear}
+                    "cancel": cmd_queue_cancel, "clear": cmd_queue_clear,
+                    "priority": cmd_queue_priority}
         if args.subcommand is None:
             args.all = False
         return handlers[args.subcommand](args, runner)
@@ -1639,7 +1835,16 @@ def main(argv: list[str] | None = None) -> int:
             if not args.subcommand:   # `kfleet report` alone: usage report with defaults
                 args.since, args.format, args.output = "week", None, None
             return cmd_report_usage(args, runner)
+        if args.subcommand == "run":
+            return cmd_report_run(args, runner)
+        if args.subcommand == "compare":
+            return cmd_report_compare(args, runner)
         print(f"Unknown report subcommand: {args.subcommand}", file=sys.stderr)
         return 1
+
+    elif args.command == "watchdog":
+        if not hasattr(args, "subcommand"):
+            args.subcommand = None
+        return cmd_watchdog(args, runner)
 
     return 0

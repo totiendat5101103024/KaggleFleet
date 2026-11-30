@@ -14,6 +14,15 @@ const S = {
   selectedNb: null,
   jobs: [],
   logJobId: null,
+  logSource: null,
+  logText: "",
+  queue: [],
+  pipelines: [],
+  openPipelines: new Set(),
+  filesJobId: null,
+  launchMode: "run",
+  notify: null,
+  editId: null,
   manualAuth: "api_key",
   timers: {},
 };
@@ -104,6 +113,29 @@ function hoursLeft(acc) {
   return Math.max(0, quotaHours(acc) - ((acc.usage && acc.usage.gpu_hours) || 0));
 }
 
+function fmtSize(n) {
+  if (!n) return "0 B";
+  const u = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return i ? `${n.toFixed(1)} ${u[i]}` : `${n} B`;
+}
+
+function fmtNum(v) {
+  if (typeof v !== "number") return String(v ?? "—");
+  if (v !== 0 && (Math.abs(v) < 1e-3 || Math.abs(v) >= 1e6)) return v.toPrecision(4);
+  return String(Math.round(v * 10000) / 10000);
+}
+
+function progressLabel(p) {
+  if (!p) return "";
+  const bits = [];
+  if (p.kind === "epoch") bits.push(`epoch ${p.current}/${p.total}`);
+  if (p.steps) bits.push(`step ${p.step}/${p.steps}`);
+  if (!bits.length && p.percent != null) bits.push(`${Math.round(p.percent)}%`);
+  return bits.join(" · ");
+}
+
 function statusBadge(status) {
   const map = {
     RUNNING: "info live", QUEUED: "violet live", STAGING: "violet", SUBMITTED: "violet",
@@ -120,6 +152,8 @@ function switchTab(tab) {
   if (location.hash !== "#" + tab) history.replaceState(null, "", "#" + tab);
   if (tab === "jobs") loadJobs();
   if (tab === "launch") renderAccountSelect();
+  if (tab === "queue") loadQueue();
+  if (tab === "settings") loadSettings();
 }
 
 function openModal(id) { $(id).classList.remove("hidden"); }
@@ -127,7 +161,8 @@ function closeModal(id) {
   const el = $(id);
   if (!el || el.dataset.busy === "1") return;
   el.classList.add("hidden");
-  if (id === "logs-modal") { S.logJobId = null; clearInterval(S.timers.logs); }
+  if (id === "logs-modal") { S.logJobId = null; clearInterval(S.timers.logs); stopLogStream(); }
+  if (id === "files-modal") S.filesJobId = null;
   if (id === "login-modal") resetLoginModal();
 }
 
@@ -228,6 +263,7 @@ function renderAccounts() {
           ${active ? "" : `<button class="btn btn-sm" data-acc="switch" data-id="${esc(a.id)}">${icon("star")}Make active</button>`}
           <button class="btn btn-sm" data-acc="test" data-id="${esc(a.id)}">${icon("check")}Test</button>
           <button class="btn btn-sm" data-acc="launch" data-id="${esc(a.id)}">${icon("rocket")}Launch</button>
+          <button class="btn btn-sm btn-ghost" data-acc="edit" data-id="${esc(a.id)}" title="Edit label, quota and notes">${icon("edit")}</button>
           <span class="spacer"></span>
           <button class="btn btn-sm btn-ghost btn-danger" data-acc="delete" data-id="${esc(a.id)}" title="Remove account">${icon("trash")}</button>
         </div>
@@ -244,6 +280,7 @@ async function accountAction(action, id, btn) {
     updateAccountHint();
     return;
   }
+  if (action === "edit") return openEdit(acc);
   if (action === "delete") {
     if (!confirm(`Remove @${acc.username} from KaggleFleet?\n\nThis deletes its stored sign-in on this machine only; the Kaggle account itself is not affected.`)) return;
   }
@@ -511,18 +548,35 @@ function updateAccountHint() {
     : "Add an account first.";
 }
 
-async function submitLaunch(ev) {
-  ev.preventDefault();
-  const notebook = $("f-notebook").value;
-  if (!notebook) return toast("Choose a notebook first", "error");
-  const auto = $("f-account").value === AUTO_ACCOUNT;
-  const acc = resolveAccount();
-  if (!acc) return toast(auto ? "No valid account has a free session slot" : "Choose an account", "error");
+function setLaunchMode(mode) {
+  S.launchMode = mode;
+  document.querySelectorAll("#launch-mode button").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+  document.querySelectorAll(".mode-queue").forEach((el) => el.classList.toggle("hidden", mode !== "queue"));
+  document.querySelectorAll(".mode-sweep").forEach((el) => el.classList.toggle("hidden", mode !== "sweep"));
+  document.querySelectorAll(".mode-run-only").forEach((el) => el.classList.toggle("hidden", mode !== "run"));
+  const label = { run: "Push &amp; run on Kaggle", queue: "Add to queue", sweep: "Plan sweep" }[mode];
+  $("btn-launch").innerHTML = `${icon("rocket")}${label}`;
+  if (mode !== "run") fillAfterOptions();
+}
 
+function fillAfterOptions() {
+  const opts = [
+    ...S.queue.filter((i) => ["PENDING", "DISPATCHING", "DISPATCHED"].includes(i.state))
+      .map((i) => [i.id, `queued: ${(i.notebook || "").split(/[\\/]/).pop()}`]),
+    ...S.jobs.slice(0, 30).map((j) => [j.kernel_slug, `${j.status.toLowerCase()} · @${j.username}`]),
+  ];
+  $("after-options").innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
+}
+
+const lines = (id) => $(id).value.split("\n").map((l) => l.trim()).filter(Boolean);
+const csv = (id) => $(id).value.split(",").map((v) => v.trim()).filter(Boolean);
+
+function launchBody(acc, auto) {
   const accel = $("f-accel").value;
   const maxRun = $("f-maxrun").value.trim();
-  const body = {
-    notebook,
+  const chains = parseInt($("f-chains").value, 10) || 1;
+  return {
+    notebook: $("f-notebook").value,
     account_id: auto ? "auto" : acc.id,
     accelerator: accel,
     enable_gpu: accel !== "None" && !accel.startsWith("Tpu"),
@@ -531,42 +585,331 @@ async function submitLaunch(ev) {
     strip_outputs: $("f-strip").checked,
     title: $("f-title").value.trim() || undefined,
     slug: $("f-slug").value.trim() || undefined,
-    dataset_sources: $("f-datasets").value.trim(),
+    dataset_sources: csv("f-datasets"),
+    competition_sources: csv("f-competitions"),
+    kernel_sources: csv("f-kernels"),
+    model_sources: csv("f-models"),
+    params: lines("f-params"),
     max_runtime_hours: maxRun || null,
+    max_chains: chains,
+    stop_file: chains > 1 ? ($("f-stopfile").value.trim() || null) : null,
   };
+}
+
+// POST with the preflight dialog: a 409 means checks blocked it before any quota was used.
+async function postWithPreflight(path, body) {
+  try {
+    return await api(path, { method: "POST", body });
+  } catch (e) {
+    if (e.status !== 409 || !e.data || !e.data.preflight) throw e;
+    const msgs = e.data.preflight.map((c) => `• ${c.level}: ${c.message}`).join("\n");
+    if (!confirm(`Preflight checks found problems:\n\n${msgs}\n\nContinue anyway?`)) return null;
+    body.force = true;              // remembered by the caller (the sweep's second request)
+    return api(path, { method: "POST", body });
+  }
+}
+
+async function submitLaunch(ev) {
+  ev.preventDefault();
+  if (!$("f-notebook").value) return toast("Choose a notebook first", "error");
+  const mode = S.launchMode;
+  const auto = $("f-account").value === AUTO_ACCOUNT;
+  const acc = resolveAccount();
+  // Queued runs with "auto" pick their account at push time, so a busy fleet is fine.
+  if (!acc && !(auto && mode !== "run")) return toast(auto ? "No valid account has a free session slot" : "Choose an account", "error");
+  const body = launchBody(acc || {}, auto);
+
   const btn = $("btn-launch");
   const old = btn.innerHTML;
   btn.disabled = true;
-  btn.innerHTML = `<span class="spinner"></span>Pushing to Kaggle${auto ? "" : " as @" + esc(acc.username)}…`;
   try {
-    let d;
-    try {
-      d = await api("/api/runs", { method: "POST", body });
-    } catch (e) {
-      // 409 = preflight checks blocked the push before any quota was spent.
-      if (e.status !== 409 || !e.data || !e.data.preflight) throw e;
-      const lines = e.data.preflight.map((c) => `• ${c.level}: ${c.message}`).join("\n");
-      if (!confirm(`Preflight checks found problems:\n\n${lines}\n\nPush anyway?`)) {
-        toast("Push cancelled; no Kaggle quota used", "info");
-        return;
+    if (mode === "run") {
+      const local = csv("f-localdata");
+      if (local.length && !confirm(`Upload ${local.join(", ")} as private dataset(s) of the run's Kaggle account?`)) return;
+      body.local_data = local;
+      btn.innerHTML = `<span class="spinner"></span>${local.length ? "Uploading data and pushing" : "Pushing to Kaggle"}${auto ? "" : " as @" + esc(acc.username)}…`;
+      const d = await postWithPreflight("/api/runs", body);
+      if (!d) return toast("Push cancelled; no Kaggle quota used", "info");
+      if (d.job.status === "ERROR") {
+        toast("Kaggle rejected the push: " + (d.job.error_message || "unknown error"), "error");
+      } else {
+        toast(`Pushed ${d.job.kernel_id}${d.job.auto_routed ? " (auto-picked @" + d.job.username + ")" : ""}`, "success");
+        (d.job.preflight_warnings || []).forEach((w) => toast(w, "info"));
+        if (d.next_chunk) toast(`Chunk 2 queued as ${d.next_chunk}`, "info");
+        switchTab("jobs");
       }
-      d = await api("/api/runs", { method: "POST", body: { ...body, force: true } });
-    }
-    if (d.job.status === "ERROR") {
-      toast("Kaggle rejected the push: " + (d.job.error_message || "unknown error"), "error");
+      loadJobs();
+    } else if (mode === "queue") {
+      Object.assign(body, {
+        depends_on: csv("f-after"),
+        on_failure: $("f-onfail").value,
+        priority: parseInt($("f-priority").value, 10) || 0,
+        attach_outputs: $("f-attach").checked,
+        bridge_outputs: $("f-bridge").checked,
+      });
+      btn.innerHTML = `<span class="spinner"></span>Adding to queue…`;
+      const d = await postWithPreflight("/api/queue", body);
+      if (!d) return toast("Not queued", "info");
+      toast(`Queued ${d.item.id}`, "success");
+      switchTab("queue");
     } else {
-      toast(`Pushed ${d.job.kernel_id}${d.job.auto_routed ? " (auto-picked @" + d.job.username + ")" : ""}`, "success");
-      (d.job.preflight_warnings || []).forEach((w) => toast(w, "info"));
-      switchTab("jobs");
+      const grid = {};
+      for (const line of lines("f-grid")) {
+        const i = line.indexOf("=");
+        if (i < 1) return toast(`Grid line "${line}" must look like NAME=V1,V2`, "error");
+        const raw = line.slice(i + 1).trim();
+        let values;
+        if (raw.startsWith("[")) {
+          try { values = JSON.parse(raw); } catch { return toast(`Grid line "${line}" is not a valid JSON list`, "error"); }
+        } else {
+          values = raw.split(",").map((v) => v.trim()).filter(Boolean).map((v) => { try { return JSON.parse(v); } catch { return v; } });
+        }
+        grid[line.slice(0, i).trim()] = values;
+      }
+      if (!Object.keys(grid).length) return toast("Add at least one grid line", "error");
+      Object.assign(body, { grid, max_runs: parseInt($("f-maxruns").value, 10) || 16,
+                            priority: parseInt($("f-priority").value, 10) || 0 });
+      btn.innerHTML = `<span class="spinner"></span>Planning sweep…`;
+      body.dry_run = true;
+      const plan = await postWithPreflight("/api/sweeps", body);
+      if (!plan) return toast("Sweep cancelled", "info");
+      const list = plan.runs.slice(0, 12).map((r) => `• ${r.slug}: ${JSON.stringify(r.params)}`).join("\n");
+      if (!confirm(`This queues ${plan.count} Kaggle run(s), each using GPU quota:\n\n${list}${plan.count > 12 ? "\n…" : ""}\n\nQueue them?`)) {
+        return toast("Sweep cancelled; nothing queued", "info");
+      }
+      const d = await api("/api/sweeps", { method: "POST", body: { ...body, dry_run: false } });
+      toast(`Queued sweep ${d.sweep_id} (${d.count} runs)`, "success");
+      switchTab("queue");
     }
-    loadJobs();
     loadAccounts();
   } catch (e) {
-    toast("Push failed: " + e.message, "error");
+    toast((mode === "run" ? "Push failed: " : "Failed: ") + e.message, "error");
   } finally {
     btn.disabled = false;
     btn.innerHTML = old;
   }
+}
+
+// ------------------------------------------------------------- edit account
+function openEdit(acc) {
+  S.editId = acc.id;
+  $("e-user").textContent = "@" + acc.username;
+  $("e-label").value = acc.label || acc.username;
+  $("e-quota").value = acc.quota_notes || "";
+  $("e-notes").value = acc.notes || "";
+  openModal("edit-modal");
+}
+
+async function submitEdit(ev) {
+  ev.preventDefault();
+  try {
+    await api(`/api/accounts/${encodeURIComponent(S.editId)}/update`, {
+      method: "POST",
+      body: { label: $("e-label").value.trim(), quota_notes: $("e-quota").value.trim(), notes: $("e-notes").value.trim() },
+    });
+    toast("Account saved", "success");
+    closeModal("edit-modal");
+    loadAccounts();
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+// ----------------------------------------------------------------- settings
+const EVENT_HELP = {
+  COMPLETE: "run finished", DOWNLOADED: "outputs downloaded", ERROR: "run failed", CANCELLED: "run cancelled",
+  QUEUE_EMPTY: "queue drained", TOKEN_INVALID: "sign-in stopped working", PIPELINE_DONE: "pipeline finished",
+  QUOTA_DIGEST: "weekly unused-quota digest", RUN_REPORT: "run summary after download",
+};
+
+async function loadSettings() {
+  renderDatasetAccounts();
+  try {
+    const [n, wd] = await Promise.all([api("/api/notifications"), api("/api/watchdog")]);
+    S.notify = n;
+    renderNotify();
+    renderWatchdogSettings(wd);
+  } catch (e) {
+    toast("Could not load settings: " + e.message, "error");
+  }
+}
+
+function renderNotify() {
+  const n = S.notify;
+  const describe = (c) => c.type === "telegram" ? `chat ${c.chat_id} · token hidden${c.source === "env" ? " · from environment" : ""}`
+    : c.type === "webhook" ? c.url : c.run;
+  $("notify-channels").innerHTML = n.channels.length
+    ? n.channels.map((c) => `
+      <div class="channel"><span class="badge ok">${esc(c.type)}</span><span class="mono" title="${esc(describe(c))}">${esc(describe(c))}</span>
+        ${c.type === "command" && !n.command_allowed ? "" : `<button class="btn btn-sm btn-ghost btn-danger" data-channel-rm="${esc(c.type)}" title="Remove">${icon("trash")}</button>`}</div>`).join("")
+    : `<p class="muted small">No channels yet. Add one below; notifications are sent while a worker runs.</p>`;
+  $("notify-events").innerHTML = n.available_events.map((e) => `
+    <label title="${esc(EVENT_HELP[e] || "")}"><input type="checkbox" value="${esc(e)}" ${n.events.includes(e) ? "checked" : ""}>${esc(e)}</label>`).join("");
+  $("n-command").disabled = $("n-command-save").disabled = !n.command_allowed;
+  if (!n.command_allowed) $("n-command-hint").textContent = "Disabled because the panel listens beyond 127.0.0.1. Use `kfleet notify command` on the server instead.";
+}
+
+async function notifyPost(path, body, okMsg) {
+  try {
+    S.notify = await api(`/api/notifications/${path}`, { method: "POST", body });
+    renderNotify();
+    toast(okMsg, "success");
+    return true;
+  } catch (e) {
+    toast(e.message, "error");
+    return false;
+  }
+}
+
+async function removeChannel(channel) {
+  if (!confirm(`Remove the ${channel} notification channel?`)) return;
+  try {
+    S.notify = await api(`/api/notifications/${encodeURIComponent(channel)}`, { method: "DELETE" });
+    renderNotify();
+    toast(`Removed ${channel}`, "info");
+  } catch (e) { toast(e.message, "error"); }
+}
+
+async function notifyTest(btn) {
+  btn.disabled = true;
+  try {
+    const d = await api("/api/notifications/test", { method: "POST" });
+    d.results.forEach((r) => toast(`${r.channel}: ${r.ok ? "sent" : r.error || "failed"}`, r.ok ? "success" : "error"));
+  } catch (e) { toast(e.message, "error"); }
+  finally { btn.disabled = false; }
+}
+
+function renderWatchdogSettings(wd) {
+  $("w-auth").value = wd.settings.auth_check_hours;
+  $("w-digest").value = wd.settings.digest_hours_before_reset;
+  $("watchdog-accounts").innerHTML = wd.accounts.map((a) => `
+    <div><strong>@${esc(a.username)}</strong><span class="badge ${a.status === "valid" ? "ok" : a.status === "invalid" ? "bad" : ""}">${esc(a.status)}</span>
+    <span class="faint small">${a.last_checked_at ? "checked " + esc(fmtTime(a.last_checked_at)) + (a.last_result === "unknown" ? " · couldn't reach Kaggle" : "") : "not checked yet"}</span></div>`).join("");
+}
+
+async function saveWatchdog(ev) {
+  ev.preventDefault();
+  try {
+    await api("/api/watchdog/config", { method: "POST", body: {
+      auth_check_hours: $("w-auth").value, digest_hours_before_reset: $("w-digest").value } });
+    toast("Watchdog settings saved", "success");
+    loadSettings();
+  } catch (e) { toast(e.message, "error"); }
+}
+
+async function digest(send, btn) {
+  if (send && !confirm("Send the quota digest to every notification channel now?")) return;
+  btn.disabled = true;
+  try {
+    const d = await api("/api/watchdog/digest", { method: "POST", body: { send } });
+    const box = $("digest-preview");
+    box.textContent = d.message;
+    box.classList.remove("hidden");
+    if (send) toast("Digest sent", "success");
+  } catch (e) { toast(e.message, "error"); }
+  finally { btn.disabled = false; }
+}
+
+function renderDatasetAccounts() {
+  const sel = $("d-account");
+  const prev = sel.value;
+  sel.innerHTML = S.accounts.map((a) => `<option value="${esc(a.id)}">@${esc(a.username)}</option>`).join("");
+  if (prev) sel.value = prev; else if (S.activeId) sel.value = S.activeId;
+}
+
+async function syncDataset(ev) {
+  ev.preventDefault();
+  const path = $("d-path").value.trim();
+  const acc = S.accounts.find((a) => a.id === $("d-account").value);
+  if (!path || !acc) return toast("Enter a folder and choose an account", "error");
+  if (!confirm(`Upload ${path} to Kaggle as a private dataset of @${acc.username}?`)) return;
+  const btn = $("d-submit");
+  btn.disabled = true;
+  btn.innerHTML = `<span class="spinner"></span>Uploading…`;
+  $("dataset-result").textContent = "Uploading and waiting for Kaggle to process it. Large folders take a while.";
+  try {
+    const d = await api("/api/datasets/sync", { method: "POST", body: {
+      path, account_id: acc.id, slug: $("d-slug").value.trim() || undefined, message: $("d-message").value.trim() || undefined } });
+    const ds = d.dataset;
+    $("dataset-result").innerHTML = `${ds.created ? "Created" : "New version of"} <code>${esc(ds.ref)}</code> (${esc(ds.status)}). Attach it with Datasets: <code>${esc(ds.ref)}</code>.`;
+    toast(`Uploaded ${ds.ref}`, "success");
+  } catch (e) {
+    $("dataset-result").textContent = e.message;
+    toast(e.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Upload";
+  }
+}
+
+async function datasetStatus() {
+  const acc = S.accounts.find((a) => a.id === $("d-account").value);
+  const slug = $("d-slug").value.trim() || ($("d-path").value.trim().split(/[\\/]/).filter(Boolean).pop() || "");
+  if (!slug) return toast("Enter a dataset slug or folder", "error");
+  try {
+    const d = await api(`/api/datasets/status?ref=${encodeURIComponent(slug)}${acc ? "&account_id=" + encodeURIComponent(acc.id) : ""}`);
+    $("dataset-result").innerHTML = `<code>${esc(d.ref)}</code>: ${esc(d.exists ? d.status : "not found (or not visible to @" + d.username + ")")}`;
+  } catch (e) { toast(e.message, "error"); }
+}
+
+// ----------------------------------------------------------- queue extras
+async function clearQueue() {
+  if (!confirm("Remove finished items (pushed, failed, skipped, cancelled) from the queue list? Pending items stay; job history is kept.")) return;
+  try {
+    const d = await api("/api/queue", { method: "DELETE" });
+    toast(`Removed ${d.removed} item(s)`, "info");
+    loadQueue();
+  } catch (e) { toast(e.message, "error"); }
+}
+
+const PIPELINE_EXAMPLE = {
+  name: "my-pipeline",
+  defaults: { account: "auto", accelerator: "NvidiaTeslaT4" },
+  stages: [
+    { id: "prep", notebook: "00_data_prep.ipynb" },
+    { id: "train", notebook: "02_train.ipynb", after: ["prep"], params: { lr: 0.0003 } },
+  ],
+};
+
+function pipelineDef() {
+  try { return JSON.parse($("pl-def").value); }
+  catch (e) { toast("Not valid JSON: " + e.message, "error"); return null; }
+}
+
+async function validatePipeline() {
+  const definition = pipelineDef();
+  if (!definition) return null;
+  try {
+    const d = await api("/api/pipelines", { method: "POST", body: { definition, validate_only: true } });
+    const box = $("pl-plan");
+    box.classList.remove("hidden");
+    box.textContent = JSON.stringify(d, null, 2);
+    return d;
+  } catch (e) {
+    const box = $("pl-plan");
+    box.classList.remove("hidden");
+    box.textContent = [e.message, ...((e.data && e.data.errors) || [])].join("\n");
+    return null;
+  }
+}
+
+async function runPipeline() {
+  const plan = await validatePipeline();
+  if (!plan) return;
+  const n = (plan.plan || plan.stages || []).length || "its";
+  if (!confirm(`Queue the pipeline? It starts ${n} Kaggle run(s) (more with chained stages), each using GPU quota, once a worker runs.`)) return;
+  try {
+    const d = await api("/api/pipelines", { method: "POST", body: { definition: pipelineDef() } });
+    toast(`Queued pipeline ${d.pipeline.name} (${d.pipeline.id})`, "success");
+    closeModal("pipeline-modal");
+    loadQueue();
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+function openUsage() {
+  window.open(`/api/reports/usage?format=html&since=${encodeURIComponent($("r-since").value)}`, "_blank", "noopener");
 }
 
 // --------------------------------------------------------------------- jobs
@@ -604,9 +947,15 @@ function renderJobs() {
     const live = ACTIVE_STATES.includes(j.status);
     const lastLine = (j.error_message || j.last_log_snippet || "").trim().split("\n").pop() || "—";
     const done = ["COMPLETE", "DOWNLOADED"].includes(j.status);
+    const p = j.progress;
+    const prog = live && p && (p.percent != null || p.metrics) ? `
+        <div class="job-progress" title="${esc(p.metrics_line || "")}">
+          ${p.percent != null ? `<div class="meter"><span style="width:${Math.min(100, p.percent).toFixed(1)}%"></span></div>` : ""}
+          <span class="small faint">${esc([progressLabel(p), ...Object.entries(p.metrics || {}).slice(0, 2).map(([k, v]) => `${k}=${fmtNum(v)}`)].filter(Boolean).join(" · "))}</span>
+        </div>` : "";
     return `
       <tr>
-        <td>${statusBadge(j.status)}</td>
+        <td>${statusBadge(j.status)}${prog}</td>
         <td><div style="font-weight:600">${esc(j.title || j.kernel_slug)}</div><div class="kid mono small faint" title="${esc(j.kernel_id)}">${esc(j.kernel_id)}</div></td>
         <td class="mono small">@${esc(j.username)}</td>
         <td class="small">${esc(j.accelerator === "None" ? "CPU" : j.accelerator.replace("NvidiaTesla", ""))}</td>
@@ -618,6 +967,7 @@ function renderJobs() {
             <button class="btn btn-sm" data-job="logs" data-id="${esc(j.id)}">${icon("terminal")}Logs</button>
             <button class="btn btn-sm btn-ghost" data-job="status" data-id="${esc(j.id)}" title="Check status on Kaggle">${icon("refresh")}</button>
             <button class="btn btn-sm btn-ghost" data-job="download" data-id="${esc(j.id)}" title="Download outputs" ${done ? "" : "disabled"}>${icon("download")}</button>
+            <button class="btn btn-sm btn-ghost" data-job="files" data-id="${esc(j.id)}" title="Browse downloaded outputs" ${j.output_dir ? "" : "disabled"}>${icon("folder")}</button>
           </span>
         </td>
       </tr>`;
@@ -626,6 +976,7 @@ function renderJobs() {
 
 async function jobAction(action, id, btn) {
   if (action === "logs") return openLogs(id);
+  if (action === "files") return openFiles(id);
   if (btn) btn.disabled = true;
   try {
     if (action === "status") {
@@ -652,17 +1003,82 @@ async function refreshLiveStatuses() {
   if (live.length) { loadJobs(); loadAccounts(); }
 }
 
+function jobById(id) { return S.jobs.find((j) => j.id === id); }
+
 async function openLogs(id) {
   S.logJobId = id;
-  const job = S.jobs.find((j) => j.id === id);
+  S.logText = "";
+  const job = jobById(id);
   $("log-job").textContent = job ? job.kernel_id : id;
   $("log-content").textContent = "Fetching logs from Kaggle…";
+  renderProgress(null);
   openModal("logs-modal");
-  await refreshLogs();
-  clearInterval(S.timers.logs);
-  S.timers.logs = setInterval(() => {
-    if (S.logJobId && $("log-follow").checked) refreshLogs();
-  }, 15000);
+  if (job && ACTIVE_STATES.includes(job.status) && $("log-follow").checked && window.EventSource) {
+    startLogStream(id);
+  } else {
+    await refreshLogs();
+  }
+}
+
+function setLogStatus(status) {
+  $("log-status").outerHTML = statusBadge(status).replace("<span ", '<span id="log-status" ');
+}
+
+function showLogText(text) {
+  const box = $("log-content");
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.textContent = (text || "").trim() || "(Kaggle has not returned any log output yet)";
+  if ($("log-follow").checked || atBottom) box.scrollTop = box.scrollHeight;
+  $("log-time").textContent = "Updated " + new Date().toLocaleTimeString();
+}
+
+function renderProgress(p) {
+  const show = p && (p.percent != null || (p.metrics && Object.keys(p.metrics).length));
+  $("log-progress").classList.toggle("hidden", !show);
+  if (!show) return;
+  $("log-progress-label").textContent = progressLabel(p) || "Latest metrics";
+  $("log-progress-pct").textContent = p.percent != null ? `${Math.round(p.percent)}%` : "";
+  $("log-progress-bar").style.width = `${Math.min(100, p.percent || 0)}%`;
+  $("log-metrics").innerHTML = Object.entries(p.metrics || {})
+    .map(([k, v]) => `<span>${esc(k)}=${esc(fmtNum(v))}</span>`).join("");
+}
+
+// Live logs over Server-Sent Events. The server checks Kaggle every 15 s and
+// sends only new text; the stream ends by itself when the run finishes.
+function startLogStream(id) {
+  stopLogStream();
+  S.logText = "";                 // a new stream starts with the full log
+  const src = new EventSource(`/api/runs/${encodeURIComponent(id)}/logs/stream`);
+  S.logSource = src;
+  $("log-time").textContent = "Live: connecting…";
+  src.addEventListener("log", (ev) => {
+    if (S.logJobId !== id) return;
+    const d = JSON.parse(ev.data);
+    S.logText = d.reset != null ? d.reset : S.logText + (d.append || "");
+    showLogText(S.logText);
+    $("log-time").textContent = "Live · updated " + new Date().toLocaleTimeString();
+  });
+  src.addEventListener("status", (ev) => { if (S.logJobId === id) setLogStatus(JSON.parse(ev.data).status); });
+  src.addEventListener("progress", (ev) => { if (S.logJobId === id) renderProgress(JSON.parse(ev.data)); });
+  src.addEventListener("end", (ev) => {
+    const d = JSON.parse(ev.data);
+    stopLogStream();
+    if (S.logJobId === id) $("log-time").textContent = d.reason === "finished"
+      ? `Run ${String(d.status).toLowerCase()} · ${new Date().toLocaleTimeString()}`
+      : d.reason === "error" ? "Live view stopped: " + (d.error || "error")
+      : "Live view timed out; press Refresh or reopen.";
+    loadJobs();
+  });
+  // Don't let the browser reconnect in a loop (each connection queries Kaggle).
+  src.onerror = () => {
+    if (S.logSource !== src) return;
+    stopLogStream();
+    if (S.logJobId === id) { $("log-time").textContent = "Live view disconnected"; refreshLogs(); }
+  };
+}
+
+function stopLogStream() {
+  if (S.logSource) { S.logSource.close(); S.logSource = null; }
 }
 
 async function refreshLogs() {
@@ -671,13 +1087,257 @@ async function refreshLogs() {
   try {
     const d = await api(`/api/runs/${encodeURIComponent(id)}/logs`);
     if (id !== S.logJobId) return;
-    const box = $("log-content");
-    box.textContent = (d.logs || "").trim() || "(Kaggle has not returned any log output yet)";
-    $("log-status").outerHTML = statusBadge(d.status).replace("<span ", '<span id="log-status" ');
-    $("log-time").textContent = "Updated " + new Date().toLocaleTimeString();
-    if ($("log-follow").checked) box.scrollTop = box.scrollHeight;
+    S.logText = d.text != null ? d.text : (d.logs || "");
+    showLogText(S.logText);
+    setLogStatus(d.status);
+    renderProgress(d.progress);
   } catch (e) {
     $("log-content").textContent = "Could not load logs: " + e.message;
+  }
+}
+
+function toggleLive() {
+  const id = S.logJobId;
+  if (!id) return;
+  const job = jobById(id);
+  if ($("log-follow").checked && job && ACTIVE_STATES.includes(job.status) && window.EventSource) startLogStream(id);
+  else { stopLogStream(); $("log-time").textContent = "Live view off"; }
+}
+
+// ------------------------------------------------------------ artifact browser
+async function openFiles(id) {
+  S.filesJobId = id;
+  const job = jobById(id);
+  $("files-job").textContent = job ? job.kernel_id : id;
+  $("files-list").innerHTML = `<p class="muted" style="padding:10px">Loading…</p>`;
+  $("files-preview").innerHTML = `<p class="muted">Pick a file to preview it.</p>`;
+  $("files-dir").textContent = "";
+  $("files-report").href = `/api/runs/${encodeURIComponent(id)}/report?format=html`;
+  openModal("files-modal");
+  try {
+    const d = await api(`/api/runs/${encodeURIComponent(id)}/files`);
+    if (S.filesJobId !== id) return;
+    $("files-dir").textContent = d.output_dir || "";
+    if (!d.files.length) {
+      $("files-list").innerHTML = `<p class="muted" style="padding:10px">${d.output_dir ? "The output folder is empty." : "No outputs downloaded yet."}</p>`;
+      return;
+    }
+    $("files-list").innerHTML = d.files.map((f) => `
+      <button type="button" data-file="${esc(f.path)}">
+        ${icon(f.kind === "image" ? "report" : "file")}
+        <span class="fname">${esc(f.path)}</span><span class="fsize">${esc(fmtSize(f.size))}</span>
+      </button>`).join("") + (d.truncated ? `<p class="muted small" style="padding:8px">List truncated.</p>` : "");
+    const first = d.files.find((f) => /(^|\/)metrics\.json$/i.test(f.path)) || d.files.find((f) => f.kind === "image");
+    if (first) previewFile(first.path);
+  } catch (e) {
+    $("files-list").innerHTML = `<p class="muted" style="padding:10px">${esc(e.message)}</p>`;
+  }
+}
+
+async function previewFile(path) {
+  const id = S.filesJobId;
+  if (!id) return;
+  document.querySelectorAll("#files-list button").forEach((b) => b.classList.toggle("selected", b.dataset.file === path));
+  const box = $("files-preview");
+  box.innerHTML = `<p class="muted">Loading…</p>`;
+  try {
+    const d = await api(`/api/runs/${encodeURIComponent(id)}/files?path=${encodeURIComponent(path)}`);
+    if (S.filesJobId !== id) return;
+    const head = `<div class="mono small faint" style="margin-bottom:8px">${esc(path)} · ${esc(fmtSize(d.size))}</div>`;
+    if (d.kind === "image" && d.data_uri && d.data_uri.startsWith("data:image/")) {
+      box.innerHTML = head;
+      const img = document.createElement("img");      // set via property, never parsed as HTML
+      img.alt = path;
+      img.src = d.data_uri;
+      box.appendChild(img);
+    } else if (d.kind === "table") {
+      const cols = d.columns || [];
+      box.innerHTML = head + `<div class="table-wrap"><table class="table"><thead><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${
+        (d.rows || []).map((r) => `<tr>${r.map((c) => `<td class="mono small">${esc(c)}</td>`).join("")}</tr>`).join("")
+      }</tbody></table></div>` + (d.truncated ? `<p class="muted small">Showing the first rows only.</p>` : "");
+    } else if (d.kind === "text") {
+      box.innerHTML = head + `<pre class="logbox"></pre>` + (d.truncated ? `<p class="muted small">Showing the first 64 KB.</p>` : "");
+      box.querySelector("pre").textContent = d.text;
+    } else {
+      box.innerHTML = head + `<p class="muted">${esc(d.note || "No preview for this file type.")}</p>`;
+    }
+  } catch (e) {
+    box.innerHTML = `<p class="muted">${esc(e.message)}</p>`;
+  }
+}
+
+// -------------------------------------------------------------------- queue
+const QUEUE_BADGE = { PENDING: "violet", DISPATCHING: "info live", DISPATCHED: "ok", FAILED: "bad", SKIPPED: "warn", CANCELLED: "" };
+
+async function loadQueue() {
+  try {
+    const all = $("queue-all").checked;
+    const [q, pl, wd] = await Promise.all([
+      api("/api/queue" + (all ? "?all=true" : "")),
+      api("/api/pipelines"),
+      api("/api/watchdog").catch(() => null),
+    ]);
+    S.queue = q.items || [];
+    S.pipelines = pl.pipelines || [];
+    renderWorkerCard(q.worker, q.counts || {});
+    renderWatchdogCard(wd);
+    renderQueue();
+    renderPipelines();
+  } catch (e) {
+    toast("Could not load the queue: " + e.message, "error");
+  }
+}
+
+function renderWorkerCard(w, counts) {
+  const pending = counts.PENDING || 0;
+  const count = $("queue-count");
+  count.textContent = pending;
+  count.classList.toggle("hidden", !pending);
+  const running = w && w.running;
+  $("worker-card").className = "card card-pad ops-card";
+  $("worker-card").innerHTML = `
+    <h3>${icon("activity")}Worker <span class="badge ${running ? (w.stale ? "warn" : "ok") : "bad"}">${running ? (w.stale ? "stale" : "running") : "stopped"}</span></h3>
+    <p>${running
+      ? `Polls runs, downloads outputs and pushes queued runs every ${esc(w.interval)} s.`
+      : "Queued runs will not start until a worker runs: start <code>kfleet worker</code> or <code>kfleet serve</code>."}</p>
+    <dl class="meta">
+      ${running ? `<dt>Process</dt><dd>${esc(w.owner)} · pid ${esc(w.pid)}</dd>` : ""}
+      <dt>Last heartbeat</dt><dd>${w && w.heartbeat_age_seconds != null ? esc(w.heartbeat_age_seconds) + " s ago" : "—"}</dd>
+      <dt>Queue</dt><dd>${Object.entries(counts).map(([k, v]) => `${v} ${k.toLowerCase()}`).join(", ") || "empty"}</dd>
+    </dl>`;
+}
+
+function renderWatchdogCard(wd) {
+  const el = $("watchdog-card");
+  el.className = "card card-pad ops-card";
+  if (!wd) { el.innerHTML = `<h3>${icon("check")}Watchdog</h3><p>Unavailable.</p>`; return; }
+  const s = wd.settings;
+  const bad = wd.accounts.filter((a) => a.status === "invalid");
+  const next = wd.digest.next_digest_at ? fmtTime(wd.digest.next_digest_at) : "off";
+  el.innerHTML = `
+    <h3>${icon("check")}Watchdog ${bad.length ? `<span class="badge bad">${bad.length} sign-in invalid</span>` : `<span class="badge ok">sign-ins ok</span>`}</h3>
+    <p>${wd.notifications_configured ? "Alerts go to your notification channels." : "No notification channel is configured, so alerts go nowhere (see <code>kfleet notify</code>)."}</p>
+    <dl class="meta">
+      <dt>Sign-in checks</dt><dd>${s.auth_check_hours ? `every ${esc(s.auth_check_hours)} h` : "off"}</dd>
+      <dt>Quota digest</dt><dd>${s.digest_hours_before_reset ? `${esc(s.digest_hours_before_reset)} h before reset · next ${esc(next)}` : "off"}</dd>
+      ${bad.length ? `<dt>Invalid</dt><dd>${bad.map((a) => "@" + esc(a.username)).join(", ")}</dd>` : ""}
+    </dl>
+    <div class="actions" style="margin-top:10px"><button class="btn btn-sm" data-action="watchdog-check" title="One read-only Kaggle call per account">${icon("check")}Check sign-ins now</button></div>`;
+}
+
+function renderQueue() {
+  const body = $("queue-body");
+  if (!S.queue.length) {
+    body.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:32px" class="muted">Nothing queued. Add runs with <code>kfleet queue add</code>, <code>kfleet run sweep</code> or <code>kfleet pipeline run</code>.</td></tr>`;
+    return;
+  }
+  const accName = (a) => {
+    if (!a) return "active";
+    if (a === "auto" || a === AUTO_ACCOUNT) return "auto";
+    const acc = S.accounts.find((x) => x.id === a || x.username === a);
+    return acc ? "@" + acc.username : a;
+  };
+  body.innerHTML = S.queue.map((it) => {
+    const pending = it.state === "PENDING";
+    const nb = (it.notebook || "").split(/[\\/]/).pop();
+    const chain = it.max_chains > 1 ? ` <span class="badge">chunk ${it.chain_index}/${it.max_chains}</span>` : "";
+    const group = it.stage ? `<div class="small faint">stage ${esc(it.stage)}</div>` : it.group ? `<div class="small faint mono">${esc(it.group)}</div>` : "";
+    const job = it.job_id ? `${statusBadge(it.job_status)} <span class="small">@${esc(it.job_username || "")}</span>` : "—";
+    return `
+      <tr>
+        <td><span class="badge ${QUEUE_BADGE[it.state] || ""}">${esc(it.state.toLowerCase())}</span></td>
+        <td><div style="font-weight:600">${esc(nb)}${chain}</div>${group}<div class="mono small faint">${esc(it.id)}</div></td>
+        <td class="mono small">${esc(accName(it.account || (it.options && it.options.account_id)))}</td>
+        <td>${pending ? `<span class="prio">
+              <button class="btn btn-sm btn-ghost" data-q="up" data-id="${esc(it.id)}" title="Raise priority">${icon("up")}</button>
+              <span class="prio-val">${esc(it.priority)}</span>
+              <button class="btn btn-sm btn-ghost" data-q="down" data-id="${esc(it.id)}" title="Lower priority">${icon("down")}</button>
+            </span>` : `<span class="prio-val">${esc(it.priority)}</span>`}</td>
+        <td><div class="snippet small" title="${esc(it.last_error || "")}">${esc(it.last_error || (it.depends_on || []).join(", ") || "—")}</div></td>
+        <td>${job}</td>
+        <td class="right">${pending ? `<button class="btn btn-sm btn-ghost btn-danger" data-q="cancel" data-id="${esc(it.id)}">${icon("x")}Cancel</button>` : ""}</td>
+      </tr>`;
+  }).join("");
+}
+
+async function queueAction(action, id, btn) {
+  const item = S.queue.find((i) => i.id === id);
+  if (!item) return;
+  if (btn) btn.disabled = true;
+  try {
+    if (action === "cancel") {
+      if (!confirm(`Cancel queue item ${id}? It has not been pushed, so no quota is used.`)) return;
+      await api(`/api/queue/${encodeURIComponent(id)}`, { method: "DELETE" });
+      toast("Cancelled " + id, "info");
+    } else {
+      const priority = item.priority + (action === "up" ? 1 : -1);
+      await api(`/api/queue/${encodeURIComponent(id)}/priority`, { method: "POST", body: { priority } });
+    }
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+    loadQueue();
+  }
+}
+
+async function renderPipelines() {
+  const el = $("pipelines-list");
+  if (!S.pipelines.length) {
+    el.innerHTML = `<div class="card empty"><h3>No pipelines yet</h3><p>Start one with <code>kfleet pipeline run fleet.json</code>.</p></div>`;
+    return;
+  }
+  const badge = { RUNNING: "info live", COMPLETE: "ok", FAILED: "bad" };
+  el.innerHTML = S.pipelines.slice().reverse().map((p) => `
+    <div class="card card-pad" id="pl-${esc(p.id)}">
+      <div class="pl-head">
+        <h3>${esc(p.name)}</h3><span class="badge ${badge[p.state] || ""}">${esc((p.state || "").toLowerCase())}</span>
+        <span class="mono small faint">${esc(p.id)}</span>
+        <span class="small faint">started ${esc(fmtTime(p.created_at))}</span>
+        <span style="margin-left:auto"></span>
+        <button class="btn btn-sm" data-pl="${esc(p.id)}">${S.openPipelines.has(p.id) ? "Hide stages" : "Stages"}</button>
+      </div>
+      <div class="pl-stages" data-stages="${esc(p.id)}"></div>
+    </div>`).join("");
+  for (const id of S.openPipelines) loadPipelineStages(id);
+}
+
+async function loadPipelineStages(id) {
+  const box = document.querySelector(`[data-stages="${CSS.escape(id)}"]`);
+  if (!box) return;
+  try {
+    const d = await api(`/api/pipelines/${encodeURIComponent(id)}`);
+    const cls = { done: "ok", failed: "bad", waiting: "violet" };
+    box.innerHTML = (d.pipeline.stages_detail || []).map((r) => `
+      <span class="pl-stage" title="${esc(r.reason || "")}">
+        <span class="badge ${cls[r.outcome] || ""}">${esc(r.outcome)}</span>
+        <strong>${esc(r.stage)}</strong>
+        ${r.job_status ? `<span class="small faint">${esc(r.job_status.toLowerCase())}${r.username ? " · @" + esc(r.username) : ""}</span>` : ""}
+      </span>`).join("") || `<span class="muted small">No stages.</span>`;
+  } catch (e) {
+    box.innerHTML = `<span class="muted small">${esc(e.message)}</span>`;
+  }
+}
+
+function togglePipeline(id) {
+  if (S.openPipelines.has(id)) S.openPipelines.delete(id); else S.openPipelines.add(id);
+  renderPipelines();
+}
+
+async function watchdogCheck(btn) {
+  if (btn) { btn.disabled = true; btn.textContent = "Checking…"; }
+  try {
+    const d = await api("/api/watchdog/check", { method: "POST" });
+    const bad = d.results.filter((r) => r.result === "invalid");
+    const unknown = d.results.filter((r) => r.result === "unknown");
+    toast(bad.length ? `Sign-in invalid: ${bad.map((r) => "@" + r.username).join(", ")}`
+      : unknown.length ? `Could not reach Kaggle for ${unknown.length} account(s)` : "All sign-ins work",
+      bad.length ? "error" : unknown.length ? "info" : "success");
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    loadQueue();
+    loadAccounts();
   }
 }
 
@@ -697,16 +1357,33 @@ document.addEventListener("click", (ev) => {
     return;
   }
   if (t.dataset.tab) return switchTab(t.dataset.tab);
-  if (t.dataset.open) return openModal(t.dataset.open);
+  if (t.dataset.open) {
+    if (t.dataset.open === "pipeline-modal" && !$("pl-def").value.trim()) $("pl-def").value = JSON.stringify(PIPELINE_EXAMPLE, null, 2);
+    return openModal(t.dataset.open);
+  }
   if (t.hasAttribute("data-close")) return closeModal(t.closest(".modal-bg").id);
   if (t.dataset.acc) return accountAction(t.dataset.acc, t.dataset.id, t);
   if (t.dataset.job) return jobAction(t.dataset.job, t.dataset.id, t);
+  if (t.dataset.q) return queueAction(t.dataset.q, t.dataset.id, t);
+  if (t.dataset.pl) return togglePipeline(t.dataset.pl);
+  if (t.dataset.file) return previewFile(t.dataset.file);
+  if (t.dataset.mode) return setLaunchMode(t.dataset.mode);
+  if (t.dataset.channelRm) return removeChannel(t.dataset.channelRm);
   if (t.dataset.nb) return selectNotebook(t.dataset.nb);
   if (t.dataset.auth) return setManualAuth(t.dataset.auth);
   switch (t.dataset.action) {
     case "import": return importCredentials();
     case "rescan": return loadNotebooks();
     case "reload-jobs": return loadJobs();
+    case "reload-queue": return loadQueue();
+    case "watchdog-check": return watchdogCheck(t).then(() => S.tab === "settings" && loadSettings());
+    case "clear-queue": return clearQueue();
+    case "save-events": return notifyPost("events", { events: [...document.querySelectorAll("#notify-events input:checked")].map((i) => i.value) }, "Events saved");
+    case "notify-test": return notifyTest(t);
+    case "digest-preview": return digest(false, t);
+    case "digest-send": return digest(true, t);
+    case "dataset-status": return datasetStatus();
+    case "open-usage": return openUsage();
   }
 });
 
@@ -722,7 +1399,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("btn-login-copy").addEventListener("click", copyLoginUrl);
   $("btn-login-finish").addEventListener("click", finishLinkLogin);
   $("login-code").addEventListener("keydown", (e) => { if (e.key === "Enter") finishLinkLogin(); });
-  $("btn-log-refresh").addEventListener("click", refreshLogs);
+  $("btn-log-refresh").addEventListener("click", () => (S.logSource ? startLogStream(S.logJobId) : refreshLogs()));
   $("manual-form").addEventListener("submit", submitManual);
   $("launch-form").addEventListener("submit", submitLaunch);
   $("f-notebook").addEventListener("change", (e) => selectNotebook(e.target.value));
@@ -730,14 +1407,38 @@ document.addEventListener("DOMContentLoaded", () => {
   $("f-accel").addEventListener("change", (e) =>
     $("p100-note").classList.toggle("hidden", e.target.value !== "NvidiaTeslaP100"));
   $("jobs-filter").addEventListener("change", loadJobs);
+  $("queue-all").addEventListener("change", loadQueue);
+  $("edit-form").addEventListener("submit", submitEdit);
+  $("watchdog-form").addEventListener("submit", saveWatchdog);
+  $("dataset-form").addEventListener("submit", syncDataset);
+  $("btn-pl-validate").addEventListener("click", validatePipeline);
+  $("btn-pl-run").addEventListener("click", runPipeline);
+  $("notify-telegram-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (await notifyPost("telegram", { bot_token: $("n-tg-token").value.trim(), chat_id: $("n-tg-chat").value.trim() }, "Telegram saved")) {
+      $("n-tg-token").value = "";
+    }
+  });
+  $("notify-webhook-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (await notifyPost("webhook", { url: $("n-webhook").value.trim() }, "Webhook saved")) $("n-webhook").value = "";
+  });
+  $("notify-command-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (await notifyPost("command", { run: $("n-command").value.trim() }, "Command saved")) $("n-command").value = "";
+  });
+  $("log-follow").addEventListener("change", toggleLive);
 
   refreshAll();
   const fromHash = location.hash.slice(1);
-  if (["accounts", "launch", "jobs"].includes(fromHash)) switchTab(fromHash);
+  if (["accounts", "launch", "jobs", "queue", "settings"].includes(fromHash)) switchTab(fromHash);
 
   S.timers.jobs = setInterval(() => {
     if ($("jobs-auto").checked && !document.hidden) loadJobs();
   }, 10000);
+  S.timers.queue = setInterval(() => {
+    if (S.tab === "queue" && !document.hidden) loadQueue();
+  }, 15000);
   S.timers.live = setInterval(() => {
     if ($("jobs-auto").checked && !document.hidden) refreshLiveStatuses();
   }, 30000);

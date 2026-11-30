@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import re
 import signal
 import sys
 import threading
+import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,16 +25,20 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .api_handlers import ApiDispatcher
+from .api_handlers import ApiDispatcher, RawResponse
 from ..account_manager import AccountManager
 from ..notebook_manager import NotebookManager
 from ..kaggle_runner import KaggleRunner
+from ..models import JobStatus
+from ..run_reports import log_text, parse_progress
 from ..notifications import get_notifier
 from ..storage import StorageEngine
-from ..worker import FleetWorker, WorkerBusyError
+from ..worker import FleetWorker, WorkerBusyError, worker_status
 
 
 STATIC_DIR = Path(__file__).parent / "static"
+_LOG_STREAM_PATH = re.compile(r"^/api/runs/([^/]+)/logs/stream$")
+_FINISHED = (JobStatus.COMPLETE, JobStatus.DOWNLOADED, JobStatus.ERROR, JobStatus.CANCELLED)
 
 
 class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
@@ -42,6 +48,11 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
     dispatcher: ApiDispatcher
     allowed_hosts: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
     any_host: bool = False          # True when bound to 0.0.0.0 / :: on purpose
+    # Live log streams (SSE). Each open stream fetches logs from Kaggle every
+    # `log_stream_interval` seconds, so both the rate and the count are capped.
+    log_stream_interval: float = 15.0
+    log_stream_max_seconds: float = 1800.0
+    log_streams: threading.BoundedSemaphore = threading.BoundedSemaphore(4)
 
     server_version = "KaggleFleet"
     sys_version = ""
@@ -96,6 +107,10 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             if not self._api_request_allowed("GET"):
                 return
+            m = _LOG_STREAM_PATH.match(path)
+            if m:
+                self._stream_logs(m.group(1))
+                return
             status_code, response_data = self.dispatcher.dispatch("GET", path, query_string=query)
             self._send_json(status_code, response_data)
             return
@@ -147,7 +162,89 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"error": "Not Found"})
 
+    # -- live logs (Server-Sent Events) ------------------------------------------
+
+    def _sse(self, event: str, data: Any) -> None:
+        payload = json.dumps(data, separators=(",", ":"))      # one line, no raw newlines
+        self.wfile.write(f"event: {event}\ndata: {payload}\n\n".encode())
+        self.wfile.flush()
+
+    def _stream_logs(self, job_id: str) -> None:
+        """
+        GET /api/runs/:id/logs/stream: `log` events carry new log text
+        ({"append": ...}, or {"reset": ...} when Kaggle's log no longer starts
+        with what was sent), plus `progress` and `status` events. Ends with an
+        `end` event when the job finishes or after `log_stream_max_seconds`.
+        """
+        runner = self.dispatcher.runner
+        job = runner.get_job(job_id)
+        if job is None:
+            self._send_json(404, {"error": f"Job '{job_id}' not found"})
+            return
+        if not self.log_streams.acquire(blocking=False):
+            self._send_json(429, {"error": "Too many live log streams are open; close one first."})
+            return
+        try:
+            self.send_response(200)
+            self._send_security_headers()
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self.wfile.write(b"retry: 30000\n\n")
+            sent = ""
+            deadline = time.monotonic() + self.log_stream_max_seconds
+            while True:
+                # Without a worker nothing else refreshes the status from Kaggle.
+                if job.status not in _FINISHED and not worker_status(runner.storage.base_dir)["running"]:
+                    try:
+                        job = runner.check_status(job.id)
+                    except Exception:
+                        pass
+                text = log_text(runner.get_logs(job.id))
+                if text.startswith(sent):
+                    if len(text) > len(sent):
+                        self._sse("log", {"append": text[len(sent):]})
+                else:
+                    self._sse("log", {"reset": text})
+                sent = text
+                job = runner.get_job(job.id) or job
+                self._sse("status", {"status": job.status})
+                self._sse("progress", parse_progress(text) or {})
+                if job.status in _FINISHED:
+                    self._sse("end", {"reason": "finished", "status": job.status})
+                    return
+                if time.monotonic() >= deadline:
+                    self._sse("end", {"reason": "timeout", "status": job.status})
+                    return
+                time.sleep(self.log_stream_interval)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return                                   # the browser closed the stream
+        except Exception as e:                       # e.g. the job or its account was removed
+            try:
+                self._sse("end", {"reason": "error", "error": str(e)})
+            except OSError:
+                pass
+        finally:
+            self.log_streams.release()
+
+    def _send_raw(self, status_code: int, raw: RawResponse) -> None:
+        self.send_response(status_code)
+        self._send_security_headers()
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", raw.content_type)
+        for k, v in raw.headers.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(raw.body)))
+        self.end_headers()
+        self.wfile.write(raw.body)
+
     def _send_json(self, status_code: int, data: Any) -> None:
+        if isinstance(data, RawResponse):
+            self._send_raw(status_code, data)
+            return
         body = json.dumps(data, indent=2).encode("utf-8")
         self.send_response(status_code)
         self._send_security_headers()
@@ -249,11 +346,13 @@ class KaggleFleetServer:
             notifier=get_notifier(self.storage.base_dir / "notifications.json"),
         )
 
+        self.is_exposed = host not in ("127.0.0.1", "localhost", "::1")
         self.dispatcher = ApiDispatcher(
             account_manager=self.account_manager,
             notebook_manager=self.notebook_manager,
             runner=self.runner,
             storage=self.storage,
+            allow_command_config=not self.is_exposed,
         )
 
         # Create handler class with injected dispatcher
@@ -265,13 +364,14 @@ class KaggleFleetServer:
         hosts.update(h.strip().lower() for h in (allowed_hosts or []) if h.strip())
         Handler.allowed_hosts = frozenset(hosts)
         Handler.any_host = host in ("0.0.0.0", "::", "")
-        self.is_exposed = host not in ("127.0.0.1", "localhost", "::1")
+        Handler.log_streams = threading.BoundedSemaphore(4)
 
         self.httpd = _QuietThreadingHTTPServer((self.host, self.port), Handler)
         # In case port was 0, retrieve bound port
         self.server_port = self.httpd.server_port
         self._server_thread: threading.Thread | None = None
         self._is_running = False
+        self._shutdown_lock = threading.Lock()
 
         # The worker loop (polling, unattended downloads, queue dispatch) runs
         # here unless a separate `kfleet worker` already owns this state dir.
@@ -305,18 +405,26 @@ class KaggleFleetServer:
             self.shutdown()
 
     def shutdown(self) -> None:
-        """Gracefully stop server."""
-        if self._is_running:
-            self._is_running = False
-            self.httpd.shutdown()
-            self.httpd.server_close()
-            if self._server_thread and self._server_thread.is_alive():
-                self._server_thread.join(timeout=2)
-        if self.worker is not None:
-            self.worker.stop()
-            self.worker.join(timeout=5)
-            self.worker.release()
-            self.worker = None
+        """
+        Gracefully stop the server and its worker. Safe to call more than once.
+
+        Never call this from a request handler or from the thread running
+        `serve_forever()` while that loop is still running: `httpd.shutdown()`
+        waits for the loop to exit, so it would wait forever. Signal handlers
+        raise KeyboardInterrupt instead (see `run_server`).
+        """
+        with self._shutdown_lock:
+            if self._is_running:
+                self._is_running = False
+                self.httpd.shutdown()
+                self.httpd.server_close()
+                if self._server_thread and self._server_thread.is_alive():
+                    self._server_thread.join(timeout=2)
+            if self.worker is not None:
+                self.worker.stop()
+                self.worker.join(timeout=5)
+                self.worker.release()
+                self.worker = None
 
 
 def run_server(
@@ -347,13 +455,19 @@ def run_server(
     if open_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
 
+    # The handler runs in the main thread, which is inside serve_forever().
+    # Calling server.shutdown() here would wait for that same loop to finish
+    # and hang. Raising KeyboardInterrupt unwinds the loop instead, and
+    # serve_forever()'s `finally` then stops the HTTP server and the worker.
     def sig_handler(sig: Any, frame: Any) -> None:
-        print("\nShutting down KaggleFleet server...")
-        server.shutdown()
-        sys.exit(0)
+        # A second Ctrl+C / SIGTERM during cleanup then kills the process outright.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        raise KeyboardInterrupt
 
     signal.signal(signal.SIGINT, sig_handler)
     signal.signal(signal.SIGTERM, sig_handler)
 
     server.serve_forever()
+    print("\nKaggleFleet server stopped.")
     return 0

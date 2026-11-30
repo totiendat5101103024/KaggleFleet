@@ -7,6 +7,27 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `kfleet report run [job]`: a summary of one run from its downloaded outputs (parameters, metrics from
+  `metrics.json`-style files, CSV summaries, plots, file list, last log progress and log tail) as
+  Markdown, JSON or one self-contained HTML file with the plots embedded. `--fetch-logs` uses the full
+  Kaggle log and `--send` posts a text summary to the notification channels.
+- `kfleet report compare <job> <job>...` lines up parameters, metrics and final CSV values of several runs.
+- `RUN_REPORT` notification event (off by default): the worker sends a run summary after downloading
+  outputs.
+- Sign-in watchdog in the worker: each account is probed every 6 hours with a read-only call; when Kaggle
+  rejects its credentials the account becomes `invalid` and one `TOKEN_INVALID` notification is sent.
+  Network errors never change an account's status.
+- Weekly quota digest: one `QUOTA_DIGEST` notification 24 hours before the quota reset with each account's
+  estimated unused GPU hours.
+- `kfleet watchdog status|config|check|digest`, `kfleet worker --no-watchdog`, and
+  `GET /api/watchdog`, `POST /api/watchdog/check|config`.
+- `kfleet queue priority <item> <N>` and `POST /api/queue/:id/priority` reorder pending items.
+- Web panel: a **Queue** tab (worker and watchdog status, queued runs with priority and cancel controls,
+  pipelines with per-stage state), live log streaming over Server-Sent Events
+  (`GET /api/runs/:id/logs/stream`), progress bars and metrics parsed from logs, and an artifact browser
+  (`GET /api/runs/:id/files`) with text, CSV and image previews plus `GET /api/runs/:id/report`.
+- `GET /api/reports/usage` and `GET /api/reports/compare`. `GET /api/runs/:id/logs` adds `text` and
+  `progress`, and `GET /api/runs` adds `progress` for active jobs.
 - `--param KEY=VALUE` on `run push` and `queue add` (`"params"` in the API) sets notebook variables in the
   uploaded copy. A code cell goes after the cell tagged `parameters` (or first), and jobs record `params`.
 - `kfleet run sweep <nb> --grid lr=1e-4,3e-4 --grid seed=1,2` queues one run per combination, each with
@@ -36,7 +57,37 @@ All notable changes to this project are documented here. The format follows
   push whose outcome is unknown.
 - Jobs record `auto_download`, `download_dir` and `queue_item_id`.
 
+- Web panel **Settings** tab: notification channels, events and a test message; watchdog settings,
+  sign-in check and digest; dataset upload; usage report. The launch form can queue runs (dependencies,
+  on-failure, priority, attach or bridge outputs) and plan sweeps, and takes parameters, extra sources,
+  chained runs and local data folders. Accounts can be edited, pipelines run and the queue cleared.
+  New endpoints: `/api/notifications/*`, `/api/datasets/sync|status`, `POST /api/accounts/:id/update`,
+  `POST /api/watchdog/digest`; `POST /api/runs` takes `local_data`; `params` may be `"NAME=VALUE"` lines.
+
 ### Changed
+- `TOKEN_INVALID` and `QUOTA_DIGEST` are now among the default notification events.
+- A job id that is a kernel slug now means the slug's newest job (it used to mean the oldest).
+- `check_status` no longer queries Kaggle for finished jobs or jobs whose slug was pushed again.
+
+### Fixed
+- `kfleet serve` hung on Ctrl+C / SIGTERM; it now stops the server and its worker and exits.
+- `kfleet serve --port 0` (pick a free port) was turned into port 8080.
+- Job status was read from the whole `kaggle kernels status` line, so a kernel named e.g.
+  `autocomplete-bert` was marked COMPLETE while running, and `running-mean` never left RUNNING.
+- Polling an old job after its slug was pushed again gave it the new run's status (a DOWNLOADED job became
+  RUNNING, an ERROR became COMPLETE).
+- `--after <job id of chunk 1>` on a chained run released the dependent before the last chunk finished.
+- A `--stop-file` left in the slug's output folder by an earlier run ended a new chain after chunk 1.
+- A chained run waited forever when the previous chunk's outputs could not be downloaded or downloads were off.
+- Bridge dataset slugs of sweep runs could collide after truncation, so only one run's outputs were attached.
+- The sign-in watchdog could mark an account valid again after `kfleet account test` found credentials
+  from another account; it now only undoes the `invalid` it set itself.
+- A queue priority change made while the worker was mid-tick could be reverted.
+- An unreadable (corrupt) state file was silently replaced on the next save; a copy is now kept as
+  `<file>.corrupt-<hash>`.
+- Kernel slugs are validated, so a slug like `../../x` can no longer place staging files outside the
+  staging folder.
+- `POST /api/queue` with `bridge_outputs` but not `attach_outputs` now behaves like `--bridge`.
 - `queue clear` keeps finished items that pending items still depend on.
 - `PIPELINE_DONE` is a new notification event, enabled by default.
 - `run push` without `--watch` now records whether outputs should be downloaded (`--no-download` to opt

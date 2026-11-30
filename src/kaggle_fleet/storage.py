@@ -95,17 +95,48 @@ class StorageEngine:
                     pass
 
     def _safe_read(self, file_path: Path, default_factory: Any) -> dict[str, Any]:
-        """Safely read JSON data from file, falling back to default on error."""
+        """
+        Read a JSON state file, falling back to the default when it is missing
+        or unreadable. The next save replaces an unreadable file, so a copy of
+        a corrupt one is kept first (`<name>.corrupt-<hash>`, mode 0600)
+        rather than losing every job, queue item or account in it.
+        """
         if not file_path.exists():
             return default_factory()
         try:
             with open(file_path, encoding="utf-8") as f:
                 content = f.read().strip()
-                if not content:
-                    return default_factory()
-                return json.loads(content)
-        except (json.JSONDecodeError, OSError):
+        except (OSError, UnicodeDecodeError):
             return default_factory()
+        if not content:
+            return default_factory()
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError:
+            self._keep_corrupt(file_path, content)
+            return default_factory()
+        if not isinstance(data, dict):
+            self._keep_corrupt(file_path, content)
+            return default_factory()
+        return data
+
+    @staticmethod
+    def _keep_corrupt(file_path: Path, content: str) -> None:
+        import hashlib
+        import sys
+
+        digest = hashlib.sha1(content.encode("utf-8", "replace")).hexdigest()[:8]
+        backup = file_path.with_name(f"{file_path.name}.corrupt-{digest}")
+        if backup.exists():
+            return
+        try:
+            fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(content)
+            print(f"[kaggle_fleet] {file_path} is not valid JSON; kept a copy as {backup.name}",
+                  file=sys.stderr)
+        except OSError:
+            pass
 
     def load_accounts(self) -> dict[str, Any]:
         """Load accounts document."""

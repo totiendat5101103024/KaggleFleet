@@ -29,8 +29,9 @@ To give an agent in *your* research repo this guidance, add a line like this to 
 5. `dataset sync`, `run push --local-data` and `queue add --bridge` upload files to a co-author's Kaggle
    account (as private datasets). Do this only for data the user asked you to upload.
 6. Don't start `kfleet serve` or `kfleet worker` unless asked, because they are long-running processes
-   meant for humans. Check for one with `kfleet worker status --json`. Don't change notification settings
-   (`kfleet notify ...`) unless asked.
+   meant for humans. Check for one with `kfleet worker status --json`. Don't change notification or
+   watchdog settings (`kfleet notify ...`, `kfleet watchdog config`) unless asked, and use `--send`
+   (`report run --send`, `watchdog digest --send`) only when the user wants a message sent.
 7. Each account belongs to a real person. Do not suggest creating extra Kaggle accounts to get more quota.
 
 ### Workflow
@@ -57,14 +58,20 @@ kfleet run logs <job_id> --json
 
 # Quota and outcome summary for the team.
 kfleet report usage --json
+
+# After a run is downloaded: params, metrics, CSV summaries, plots and log tail.
+kfleet report run <job_id> --json
+kfleet report compare <job_id> <job_id> ... --json    # e.g. the runs of a sweep
 ```
 
 If a worker is running (`kfleet worker status --json` shows `"running": true`), it polls runs and
 downloads outputs by itself, so a job may already be `DOWNLOADED` when you look. `run status` is still
 fine to call; it just refreshes the same record.
 
-`<job_id>` can also be the kernel slug (for example `nb-02-train`). If you leave it out, the most
-recent job is used.
+`<job_id>` can also be the kernel slug (for example `nb-02-train`); a slug that was pushed more than once
+means its newest job. If you leave it out, the most recent job is used. `run status` on a job that has
+already finished (or whose slug was pushed again since) returns the stored record without asking Kaggle,
+because Kaggle only reports a slug's newest run.
 
 ### Choosing an account
 
@@ -133,6 +140,19 @@ kfleet run push train.ipynb --local-data ./data --json
   done. A chunk that ends in `ERROR` stops the chain. Queue items show `chain_index` / `max_chains`.
 - `--after` on a chained run waits for its last chunk. With `--attach-outputs` the dependent run uses the
   dependency's account; `--bridge` lets it run elsewhere by copying the outputs into a private dataset.
+
+### Reports and the watchdog
+
+- `report run` and `report compare` read local files only (download the outputs first). In the JSON,
+  `report.metrics` is a flat map from JSON files named like `metrics.json` / `results.json`,
+  `report.tables[]` summarizes CSVs (`numeric.<column>.last|min|max`), `report.progress` is the last
+  `epoch X/Y` + `name=value` metrics seen in the logs, and `compare` puts each key's values in run order
+  (`params[]`, `metrics[]`, `table_metrics[]`). Use `-f html -o FILE` for a self-contained page for humans.
+  `--fetch-logs` makes one read-only Kaggle call.
+- The worker checks each account's sign-in every few hours. An account whose credentials Kaggle rejects
+  becomes `status: "invalid"`; tell the user to sign in again (`kfleet account login`), which needs a human.
+  `kfleet watchdog --json` shows the last check per account. `kfleet watchdog check --json` probes now
+  (read-only calls; `result` is `valid`, `invalid` or `unknown`, and `unknown` never changes a status).
 
 ### Job status values
 
@@ -215,3 +235,9 @@ Use a different account or wait. Don't loop.
   - `datasets.py`: never write into the user's folder (stage `dataset-metadata.json` plus symlinks),
     upload only as the dataset owner's account, and create datasets private
 - Every new CLI command needs a `--json` output path that goes through `emit()` / `fail()` in `cli.py`.
+- `run_reports.py` and the artifact browser (`/api/runs/:id/files`, `/report`) handle files written by
+  notebooks, which are untrusted: escape all of it, embed images only as `data:` URIs in `<img>`, refuse
+  symlinks and paths outside the output folder (`resolve_inside`), and only serve folders inside
+  `runner.outputs_dir`. HTML reports go out with a `sandbox` CSP.
+- `watchdog.py` must only mark an account `invalid` when Kaggle rejected its credentials, never on a
+  network error or rate limit, and must alert once per transition.

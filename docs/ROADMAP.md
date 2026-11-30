@@ -146,6 +146,10 @@ These two items turn KaggleFleet from a single-run launcher into an unattended e
 
 ## Phase 4: Deep Observability & Proactive Ops
 
+> **Status: implemented** (see `CHANGELOG.md`, *Unreleased*). The watchdog, digest and `RUN_REPORT`
+> notifications run inside `kfleet worker` / `kfleet serve`. Reports are attached as text summaries;
+> Telegram `sendDocument` uploads of the HTML file are not implemented.
+
 ### 11. Experiment / Run Summary Reports (`kfleet report run`)
 - **Feasibility:** High (medium effort, 100% stdlib).
 - **Why here:** Complements #4 (usage reports) and #10 (pipelines) by turning downloaded run artifacts into readable experiment summaries.

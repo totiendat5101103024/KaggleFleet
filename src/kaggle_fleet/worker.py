@@ -9,7 +9,9 @@ Every tick the worker:
    notifications on status changes;
 2. downloads the outputs of finished jobs that asked for it (`auto_download`);
 3. pushes queued runs whose turn has come (see `scheduler.JobQueue`);
-4. writes a heartbeat to `<state dir>/worker.json`.
+4. runs the sign-in watchdog and quota digest when they are due
+   (see `watchdog.OpsWatchdog`);
+5. writes a heartbeat to `<state dir>/worker.json`.
 
 Only one worker per state directory runs at a time: it holds an exclusive
 `fcntl` lock on `<state dir>/worker.lock` for its whole life. The lock is
@@ -139,6 +141,7 @@ class FleetWorker:
         owner: str = "worker",
         log: Callable[[str], None] | None = None,
         reload_notifier: bool = True,
+        watchdog: bool = True,
     ) -> None:
         self.runner = runner
         self.storage = runner.storage
@@ -150,10 +153,16 @@ class FleetWorker:
         self.log = log or (lambda msg: None)
         self.reload_notifier = reload_notifier
         self.queue = JobQueue(runner)
+        self.queue.downloads_enabled = auto_download
+        self.queue.max_download_attempts = MAX_DOWNLOAD_ATTEMPTS
+        self.watchdog = None
+        if watchdog:
+            from .watchdog import OpsWatchdog
+            self.watchdog = OpsWatchdog(runner)
         self.started_at: str | None = None
         self.ticks = 0
         self._lock_fh: Any = None
-        self._download_failures: dict[str, int] = {}
+        self._download_failures: dict[str, int] = self.queue._download_failures   # shared view
         self._queue_busy = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -254,6 +263,8 @@ class FleetWorker:
                 self.log(_describe_dispatch(ev))
             self._check_pipelines(summary)
             self._check_queue_empty()
+        if self.watchdog is not None:
+            self._run_watchdog(summary)
 
         summary["queue"] = self.queue.counts()
         self._heartbeat("running", summary)
@@ -301,6 +312,39 @@ class FleetWorker:
                 continue
             summary["downloaded"].append({"job_id": job.id, "output_dir": out})
             self.log(f"downloaded outputs of {job.kernel_id} to {out}")
+            self._send_run_report(job.id)
+
+    def _send_run_report(self, job_id: str) -> None:
+        """A RUN_REPORT summary after an unattended download, when that event is enabled."""
+        notifier = self.runner.notifier
+        if not notifier or "RUN_REPORT" not in (getattr(notifier, "enabled_events", None) or []):
+            return
+        try:
+            from .notifications import NotificationEvent
+            from .run_reports import build_run_report, summary_text
+            job = self.runner.get_job(job_id)
+            if job is None:
+                return
+            notifier.send(NotificationEvent(
+                event_type="RUN_REPORT", message=summary_text(build_run_report(self.runner, job)),
+                job_id=job.id, kernel_slug=job.kernel_slug, username=job.username,
+                kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}"))
+        except Exception as e:  # a report must never break the loop
+            self.log(f"run report for {job_id} failed: {e}")
+
+    def _run_watchdog(self, summary: dict[str, Any]) -> None:
+        try:
+            result = self.watchdog.tick()
+        except Exception as e:  # keep the loop alive
+            summary["errors"].append(f"watchdog: {e}")
+            return
+        if result.get("auth_checks") or result.get("digest"):
+            summary["watchdog"] = result
+        for r in result.get("auth_checks", []):
+            if r["status"] != r["previous_status"]:
+                self.log(f"sign-in check: @{r['username']} is now {r['status']} ({r['message']})")
+        if (result.get("digest") or {}).get("sent"):
+            self.log("sent the weekly quota digest")
 
     def _check_pipelines(self, summary: dict[str, Any]) -> None:
         from .pipelines import PipelineManager

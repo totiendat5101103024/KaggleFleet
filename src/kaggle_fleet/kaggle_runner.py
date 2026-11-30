@@ -21,6 +21,43 @@ from .storage import StorageEngine
 _FINISHED = (JobStatus.COMPLETE, JobStatus.DOWNLOADED, JobStatus.ERROR, JobStatus.CANCELLED)
 _LOG_TIME = re.compile(r'"time"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
 _QUOTA_NOTE = re.compile(r"(\d+(?:\.\d+)?)\s*h", re.IGNORECASE)
+# `kaggle kernels status` prints: <user>/<slug> has status "KernelWorkerStatus.RUNNING"
+_STATUS_TOKEN = re.compile(r'status\s+"(?:KernelWorkerStatus\.)?([A-Za-z_]+)"', re.IGNORECASE)
+_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,49}$")
+
+
+def kernel_state(output: str, kernel_id: str = "") -> str | None:
+    """
+    JobStatus from `kaggle kernels status` output, or None when it can't be
+    told. Only the status token is read: the kernel id at the start of the
+    line (e.g. "alice/autocomplete-bert") must never decide the state.
+    """
+    m = _STATUS_TOKEN.search(output or "")
+    if m:
+        token = m.group(1).upper()
+        if token.startswith("CANCEL"):
+            return JobStatus.CANCELLED
+        return {"COMPLETE": JobStatus.COMPLETE, "RUNNING": JobStatus.RUNNING,
+                "QUEUED": JobStatus.QUEUED, "NEW_SCRIPT": JobStatus.QUEUED,
+                "ERROR": JobStatus.ERROR}.get(token)
+    # Unknown output format: fall back to keywords, with the kernel id removed.
+    text = (output or "").replace(kernel_id, "").lower() if kernel_id else (output or "").lower()
+    for word, status in (("complete", JobStatus.COMPLETE), ("running", JobStatus.RUNNING),
+                         ("queue", JobStatus.QUEUED), ("cancel", JobStatus.CANCELLED),
+                         ("fail", JobStatus.ERROR), ("error", JobStatus.ERROR)):
+        if word in text:
+            return status
+    return None
+
+
+def validate_slug(slug: str | None) -> str | None:
+    """Kernel slugs end up in file paths and kernel ids: lowercase letters, digits and dashes."""
+    if slug is None or slug == "":
+        return None
+    if not _SLUG.match(slug):
+        raise ValueError(f"Invalid kernel slug '{slug}': use 2-50 lowercase letters, digits and "
+                         "dashes, starting with a letter or digit.")
+    return slug
 
 # Values of --account / "account_id" that ask KaggleFleet to pick the account.
 AUTO_ACCOUNT_VALUES = ("auto", "__auto__")
@@ -384,13 +421,30 @@ class KaggleRunner:
         return True
 
     def get_job(self, job_id: str) -> JobRecord | None:
-        """Get a single job record by ID."""
+        """
+        A job by id or, failing that, by kernel slug or kernel id. A slug that
+        was pushed several times (re-runs, chunks of a chained run) means its
+        newest job.
+        """
         with self._lock:
-            doc = self.storage.load_jobs()
-            for j in doc.get("jobs", []):
-                if j.get("id") == job_id or j.get("kernel_slug") == job_id:
+            jobs = self.storage.load_jobs().get("jobs", [])
+            for j in jobs:
+                if j.get("id") == job_id:
                     return JobRecord.from_dict(j)
-            return None
+            matches = [j for j in jobs if job_id and job_id in (j.get("kernel_slug"), j.get("kernel_id"))]
+            if not matches:
+                return None
+            return JobRecord.from_dict(max(matches, key=lambda j: j.get("created_at") or ""))
+
+    def _superseded(self, job: JobRecord) -> bool:
+        """True when a newer job pushed the same kernel (so Kaggle reports that one)."""
+        if not job.kernel_id or not job.started_at:
+            return False
+        for j in self.storage.load_jobs().get("jobs", []):
+            if (j.get("kernel_id") == job.kernel_id and j.get("id") != job.id and j.get("started_at")
+                    and (j.get("created_at") or "") > (job.created_at or "")):
+                return True
+        return False
 
     def save_job(self, job: JobRecord) -> None:
         """Persist updated job record to storage."""
@@ -423,7 +477,7 @@ class KaggleRunner:
         checks = self.preflight_check(options, account, nb_data)
         if any(c["level"] == "error" for c in checks):
             raise PreflightError(checks)
-        slug = options.slug or nb_info.slug
+        slug = validate_slug(options.slug) or nb_info.slug
         title = options.title or nb_info.title
         kernel_id = f"{account.username}/{slug}"
 
@@ -542,6 +596,12 @@ class KaggleRunner:
         account = self.account_manager.get_account(job.account_id)
         if not account:
             return job
+        # `kernels status` always describes the slug's NEWEST version. A finished
+        # job, or one whose slug was pushed again since, would take on the status
+        # of a different run (a DOWNLOADED job turning RUNNING, an ERROR turning
+        # COMPLETE), so neither is queried.
+        if job.status in _FINISHED or self._superseded(job):
+            return job
 
         try:
             proc = self.account_manager.run_kaggle(
@@ -549,7 +609,6 @@ class KaggleRunner:
             )
 
             output = (proc.stdout or proc.stderr or "").strip()
-            lower = output.lower()
 
             # A failed query (network outage, 404, rate limit) says nothing
             # about the kernel. Parsing its text for "error" used to mark live
@@ -560,20 +619,19 @@ class KaggleRunner:
                 return job
 
             previous = job.status
-            if "complete" in lower or "has completed" in lower:
+            state = kernel_state(output, job.kernel_id)
+            if state == JobStatus.COMPLETE:
                 job.status = JobStatus.COMPLETE
                 if not job.completed_at:
                     job.completed_at = utc_now_iso()
-            elif "running" in lower or "is running" in lower:
-                job.status = JobStatus.RUNNING
-            elif "queue" in lower or "is queued" in lower:
-                job.status = JobStatus.QUEUED
-            elif "fail" in lower or "error" in lower:
+            elif state in (JobStatus.RUNNING, JobStatus.QUEUED):
+                job.status = state
+            elif state == JobStatus.ERROR:
                 job.status = JobStatus.ERROR
                 job.error_message = output
                 if not job.completed_at:
                     job.completed_at = utc_now_iso()
-            elif "cancel" in lower:
+            elif state == JobStatus.CANCELLED:
                 job.status = JobStatus.CANCELLED
                 if not job.completed_at:
                     job.completed_at = utc_now_iso()

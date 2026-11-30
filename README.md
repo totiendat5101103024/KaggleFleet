@@ -67,6 +67,9 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 - [Running notebooks](#running-notebooks)
 - [Queue and background worker](#queue-and-background-worker)
 - [Parameters, sweeps, long runs, datasets and pipelines](#parameters-sweeps-long-runs-datasets-and-pipelines)
+- [Notifications](#notifications)
+- [Reports](#usage-reports)
+- [Sign-in watchdog and quota digest](#sign-in-watchdog-and-quota-digest)
 - [Web panel](#web-panel)
 - [Using KaggleFleet from AI agents and scripts](#using-kagglefleet-from-ai-agents-and-scripts)
 - [Configuration](#configuration)
@@ -370,7 +373,10 @@ error text are masked before a message is sent.
 Notifications are sent by the `kfleet` process that notices a change: `kfleet worker`, `kfleet serve`,
 `run push --watch` or `run status`. Run a worker to get them without watching. The worker also sends
 `QUEUE_EMPTY` once every queued run has been started and has finished, an `ERROR` when a queued run
-can't be started, and `PIPELINE_DONE` when every stage of a pipeline has finished.
+can't be started, and `PIPELINE_DONE` when every stage of a pipeline has finished. `TOKEN_INVALID` and
+`QUOTA_DIGEST` come from the [watchdog](#sign-in-watchdog-and-quota-digest). `RUN_REPORT` (off by
+default; turn it on with `kfleet notify events ... RUN_REPORT`) sends a short run summary, with
+parameters and metrics, after the worker downloads a run's outputs.
 
 ## Usage reports
 
@@ -385,6 +391,45 @@ jobs by outcome, average run time, average queue wait and overhead, and the size
 `--since` (`week`, `all`, `7d` or an ISO date) sets the period for the job counts. Quota hours always
 cover the current quota week.
 
+### Run reports and comparisons
+
+```bash
+kfleet report run nb-02-train                     # Markdown summary of one run (latest job if omitted)
+kfleet report run nb-02-train -f html -o run.html # one self-contained file, plots embedded
+kfleet report run nb-02-train --fetch-logs --send # use the full Kaggle log; also send a text summary
+kfleet report compare nb-train-lr-1e-4 nb-train-lr-3e-4 -f html -o sweep.html
+```
+
+A run report reads the run's downloaded outputs (`kfleet run download` first) and shows its parameters,
+metrics from JSON files named like `metrics.json`, `results.json` or `*_scores.json` (nested keys are
+flattened; a list of numbers shows its last value), a summary of each CSV (rows, and last/min/max of
+numeric columns), every plot (`.png`, `.jpg`, `.svg`, ...), the file list, the last progress line found in
+the logs (`epoch 3/10 loss=0.41`) and the log tail. The HTML version embeds the plots as data URIs, so it
+opens anywhere offline. `compare` lines up the parameters (differing ones in bold), metrics and the final
+CSV values of two or more runs, which suits a sweep.
+
+## Sign-in watchdog and quota digest
+
+While `kfleet worker` or `kfleet serve` runs, two checks run in the background:
+
+- **Sign-in watchdog.** Every 6 hours each account is checked with one read-only call
+  (`kaggle kernels list --mine --page-size 1`). If Kaggle rejects its credentials (for example an expired
+  OAuth token), the account is marked `invalid`, so `--account auto` and the queue stop using it, and a
+  `TOKEN_INVALID` notification is sent once, saying how many queued runs are waiting for it. Network
+  errors and rate limits never change an account's status. A later successful check marks it valid again.
+- **Quota digest.** 24 hours before the weekly quota reset, one `QUOTA_DIGEST` notification lists each
+  account's estimated unused GPU hours, so the team can use them before they expire.
+
+```bash
+kfleet watchdog                                   # settings, last check per account, next digest
+kfleet watchdog config --auth-every 12 --digest-before 36   # hours; 0 turns a check off
+kfleet watchdog check [--account bob]             # check sign-ins now
+kfleet watchdog digest [--send]                   # show (or send) the digest now
+kfleet worker --no-watchdog                       # run the worker without either check
+```
+
+Settings and the last results are stored in `~/.kaggle_fleet/watchdog.json` (mode `0600`, no secrets).
+
 ## Web panel
 
 ```bash
@@ -392,11 +437,20 @@ kfleet serve                       # http://127.0.0.1:8080
 kfleet serve --port 9000 --open
 ```
 
-The panel has three views:
+The panel has five views:
 
 - **Accounts:** add, test, switch and remove accounts, with each account's estimated GPU hours this quota week and a countdown to the weekly reset.
 - **Launch notebook:** pick a notebook, an account and hardware, then push.
-- **Jobs:** live status, logs, refresh and download for every run.
+- **Jobs:** status for every run, with a progress bar parsed from the latest log line (`epoch 3/10 loss=0.41`, tqdm bars). **Logs** streams new output live while a run is active (the server checks Kaggle every 15 s and sends only new lines) and shows the current epoch and metrics. The **folder** button browses downloaded outputs: text and JSON files, CSV tables and plots are previewed in place, and **Run report** opens the HTML run report.
+- **Queue:** worker and watchdog status, queued runs (raise or lower the priority of pending runs, or cancel them), and pipelines with each stage's state. **Run pipeline** validates a `fleet.json` definition, shows how many runs it starts, then queues it. Runs already on Kaggle can only be stopped on kaggle.com.
+- **Settings:** notification channels (Telegram, webhook, shell command), which events notify, and a test message; watchdog intervals, a sign-in check and the quota digest (preview or send); uploading a local folder as a private dataset; and the usage report.
+
+The launch form runs a notebook now, **adds it to the queue** (with dependencies, on-failure, priority and attached or bridged outputs) or plans a **sweep** (it shows the run count before queueing anything). It also takes parameters, extra sources (competitions, kernel outputs, models), chained runs longer than 12 hours, and local data folders to upload. Account cards have an **Edit** button for the label, quota note and notes.
+
+Bot tokens and webhook URLs typed into Settings are stored in `notifications.json` (mode `0600`) and are never sent back to the browser. The shell-command channel can only be changed from a panel bound to `127.0.0.1` (or with `kfleet notify command`), since it runs commands on the server.
+
+The artifact browser only serves files inside the panel's outputs folder (`--outputs-dir`), never follows
+symbolic links, and shows images as data URIs, so files a notebook wrote cannot run scripts in the panel.
 
 The panel has **no login**. It listens on `127.0.0.1` and rejects requests from other websites
 (it checks the `Origin` and `Host` headers and requires JSON request bodies). To use it from another
@@ -476,14 +530,17 @@ notebook  list | inspect <notebook>
 run       push <notebook> [--param K=V] [--max-chains N] [--local-data DIR] | sweep <notebook> --grid K=V1,V2
           | list | status [job] | logs [job] | download [job]
 queue     add <notebook> [--after ID] [--on-failure] [--priority] [--attach-outputs|--bridge]
-          | list | cancel <item> | clear
+          | list | cancel <item> | priority <item> <N> | clear
 dataset   sync <dir> [--slug OWNER/SLUG] | status <OWNER/SLUG>
 pipeline  validate <file> | run <file> | status [id] | list | cancel <id>
-worker    [--interval SECONDS] [--once] [--no-download] [--no-dispatch] | status
+worker    [--interval SECONDS] [--once] [--no-download] [--no-dispatch] [--no-watchdog] | status
+watchdog  status | config [--auth-every H] [--digest-before H] | check [--account A] | digest [--send]
 serve     [--host] [--port] [--open] [--allow-host HOST] [--no-worker]
 doctor
 notify    status | telegram | webhook <url> | command <cmd> | events <EVENT...> | remove <channel> | test
 report    usage [--since] [--format md|html|csv|json] [-o FILE]
+          | run [job] [--format md|html|json] [-o FILE] [--fetch-logs] [--send]
+          | compare <job> <job>... [--format md|html|json] [-o FILE]
 ```
 
 Run `kfleet <command> <subcommand> --help` for every option.

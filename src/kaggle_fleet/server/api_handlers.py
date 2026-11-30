@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -16,9 +17,30 @@ from ..models import JobStatus, RunOptions
 from ..notebook_manager import NotebookManager
 from ..kaggle_runner import KaggleRunner, PreflightError, empty_usage, quota_info
 from ..notebook_manager import validate_params
+from ..run_reports import (
+    UnsafePathError,
+    list_output_files,
+    log_text,
+    output_root,
+    parse_progress,
+    preview_file,
+    resolve_inside,
+)
 from ..scheduler import JobQueue
 from ..storage import StorageEngine
 from ..worker import worker_status
+
+@dataclass
+class RawResponse:
+    """A non-JSON response (the HTML run report). The HTTP layer sends it as-is."""
+
+    body: bytes
+    content_type: str
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+# Generated report pages may only show inline styles and data: images, never run scripts.
+REPORT_CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox"
 
 
 class ApiDispatcher:
@@ -30,7 +52,11 @@ class ApiDispatcher:
         notebook_manager: NotebookManager | None = None,
         runner: KaggleRunner | None = None,
         storage: StorageEngine | None = None,
+        allow_command_config: bool = True,
     ) -> None:
+        # Configuring the shell-command notification channel runs commands on
+        # this machine, so it is refused when the panel listens beyond loopback.
+        self.allow_command_config = allow_command_config
         self.storage = storage or StorageEngine()
         self.account_manager = account_manager or AccountManager(storage=self.storage)
         self.notebook_manager = notebook_manager or NotebookManager()
@@ -46,8 +72,8 @@ class ApiDispatcher:
         path: str,
         query_string: str = "",
         body_data: dict[str, Any] | None = None,
-    ) -> tuple[int, dict[str, Any]]:
-        """Main dispatcher entrypoint returning (HTTP status code, response dict)."""
+    ) -> tuple[int, Any]:
+        """Main dispatcher entrypoint: (HTTP status code, response dict or RawResponse)."""
         method = method.upper()
         clean_path = path.strip("/").split("/")
         # Path format: /api/<resource>/[sub_resource]/...
@@ -78,6 +104,18 @@ class ApiDispatcher:
 
             elif resource == "pipelines":
                 return self._handle_pipelines(method, clean_path[2:], body_data or {})
+
+            elif resource == "reports":
+                return self._handle_reports(method, clean_path[2:], query)
+
+            elif resource == "notifications":
+                return self._handle_notifications(method, clean_path[2:], body_data or {})
+
+            elif resource == "datasets":
+                return self._handle_datasets(method, clean_path[2:], query, body_data or {})
+
+            elif resource == "watchdog":
+                return self._handle_watchdog(method, clean_path[2:], body_data or {})
 
             return 404, {"error": f"Unknown API endpoint: /{'/'.join(clean_path)}"}
 
@@ -280,6 +318,16 @@ class ApiDispatcher:
                 acc = self.account_manager.set_active_account(acc_id)
                 return 200, {"success": True, "active_account_id": acc.id, "account": self._public(acc)}
 
+            elif action == "update" and method == "POST":
+                if not self.account_manager.get_account(acc_id):
+                    return 404, {"error": f"Account '{acc_id}' not found"}
+                fields = {k: str(body[k]).strip() for k in ("label", "quota_notes", "notes")
+                          if body.get(k) is not None}
+                if "label" in fields and not fields["label"]:
+                    return 400, {"error": "label must not be empty"}
+                acc = self.account_manager.update_account(acc_id, **fields)
+                return 200, {"success": True, "account": self._public(acc)}
+
             elif action == "test" and method == "POST":
                 acc = self.account_manager.get_account(acc_id)
                 if not acc:
@@ -363,9 +411,48 @@ class ApiDispatcher:
             auto_download=bool(body.get("auto_download", True)),
             strip_outputs=bool(body.get("strip_outputs", False)),
             force=bool(body.get("force", False)),
-            params=validate_params(body.get("params")),
+            params=self._params(body.get("params")),
         )
         return options, max_runtime
+
+    def _sync_local_data(self, options: RunOptions, folders: list[str]
+                         ) -> tuple[bool, list[dict[str, Any]]]:
+        """
+        Upload each folder as a private dataset of the run's account and attach
+        it (like `run push --local-data`). Preflight runs first, so nothing is
+        uploaded for a push that would be blocked.
+        """
+        from ..datasets import DatasetManager, slug_for_dir
+
+        for folder in folders:
+            if not Path(folder).expanduser().is_dir():
+                raise FileNotFoundError(f"Folder '{folder}' not found")
+        account, auto = self.runner.resolve_account(options.account_id, options)
+        checks = self.runner.preflight_check(options, account)
+        if any(c["level"] == "error" for c in checks):
+            raise PreflightError(checks)
+        options.account_id = account.id
+        datasets = DatasetManager(self.runner)
+        results = []
+        for folder in folders:
+            ref = f"{account.username}/{slug_for_dir(folder)}"
+            results.append(datasets.sync(str(Path(folder).expanduser()), ref, account,
+                                         message="Synced from the KaggleFleet web panel"))
+            options.dataset_sources = list(dict.fromkeys([*options.dataset_sources, ref]))
+        return auto, results
+
+    @staticmethod
+    def _params(value: Any) -> dict[str, Any]:
+        """`params` as an object, or as a list of "KEY=VALUE" strings (parsed like `--param`)."""
+        if isinstance(value, list):
+            from ..notebook_manager import parse_param
+            out: dict[str, Any] = {}
+            for item in value:
+                if str(item).strip():
+                    key, val = parse_param(str(item))
+                    out[key] = val
+            return out
+        return validate_params(value)
 
     @staticmethod
     def _chain_args(body: dict[str, Any]) -> dict[str, Any]:
@@ -404,7 +491,7 @@ class ApiDispatcher:
                         depends_on=[str(a) for a in after],
                         on_failure=str(body.get("on_failure", "stop")),
                         priority=int(body.get("priority", 0) or 0),
-                        attach_outputs=bool(body.get("attach_outputs", False)),
+                        attach_outputs=bool(body.get("attach_outputs") or body.get("bridge_outputs")),
                         bridge_outputs=bool(body.get("bridge_outputs", False)),
                         max_runtime=max_runtime,
                         **self._chain_args(body),
@@ -426,6 +513,14 @@ class ApiDispatcher:
             if not item:
                 return 404, {"error": f"Queue item '{item_id}' not found"}
             return 200, {"item": queue.public(item)}
+        if len(sub_path) == 2 and sub_path[1] == "priority":
+            if method != "POST":
+                return 405, {"error": "Method Not Allowed"}
+            try:
+                item = queue.set_priority(item_id, int(body.get("priority", 0)))
+            except LookupError as e:
+                return 404, {"error": str(e)}
+            return 200, {"success": True, "item": queue.public(item)}
         if len(sub_path) == 1 and method == "DELETE":
             try:
                 item = queue.cancel(item_id)
@@ -514,6 +609,247 @@ class ApiDispatcher:
         return 404, {"error": "Endpoint Not Found"}
 
     # -------------------------------------------------------------------------
+    # Artifact browser and reports
+    # -------------------------------------------------------------------------
+    def _job_root(self, job_id: str) -> tuple[Any, Path | None, tuple[int, dict[str, Any]] | None]:
+        """(job, output folder, error response). Only folders inside `outputs_dir` are served."""
+        job = self.runner.get_job(job_id)
+        if not job:
+            return None, None, (404, {"error": f"Job '{job_id}' not found"})
+        root = output_root(job, self.runner.outputs_dir)
+        if root is None:
+            return job, None, None
+        try:
+            root.relative_to(self.runner.outputs_dir.resolve())
+        except ValueError:
+            return job, None, (403, {"error": f"Outputs are in {root}, outside the panel's outputs "
+                                              f"folder ({self.runner.outputs_dir}), so they are not "
+                                              "served. Use `kfleet report run` on the command line."})
+        return job, root, None
+
+    def _files(self, job_id: str, rel: str) -> tuple[int, dict[str, Any]]:
+        job, root, err = self._job_root(job_id)
+        if err:
+            return err
+        if root is None:
+            return 200, {"job_id": job.id, "output_dir": None, "files": [], "truncated": False}
+        if not rel:
+            files, truncated = list_output_files(root)
+            return 200, {"job_id": job.id, "output_dir": str(root), "files": files,
+                         "truncated": truncated}
+        try:
+            path = resolve_inside(root, rel)
+        except UnsafePathError as e:
+            return 403, {"error": str(e)}
+        if not path.is_file():
+            return 404, {"error": f"File '{rel}' not found"}
+        return 200, {"job_id": job.id, "path": rel, **preview_file(path)}
+
+    def _run_report(self, job_id: str, fmt: str) -> tuple[int, Any]:
+        from ..run_reports import build_run_report, render_run_report
+
+        job, root, err = self._job_root(job_id)
+        if err:
+            return err
+        if fmt not in ("json", "md", "html"):
+            return 400, {"error": "format must be json, md or html"}
+        data = build_run_report(self.runner, job)
+        if fmt == "html":
+            return 200, RawResponse(render_run_report(data, "html").encode("utf-8"),
+                                    "text/html; charset=utf-8",
+                                    {"Content-Security-Policy": REPORT_CSP})
+        out: dict[str, Any] = {"report": data}
+        if fmt == "md":
+            out["rendered"] = render_run_report(data, "md")
+        return 200, out
+
+    def _handle_reports(self, method: str, sub_path: list[str], query: dict[str, list[str]]
+                        ) -> tuple[int, Any]:
+        if method != "GET":
+            return 405, {"error": "Method Not Allowed"}
+        kind = sub_path[0] if sub_path else ""
+        if kind == "usage":
+            from ..reports import build_usage_report, render_report
+            data = build_usage_report(self.runner, since=query.get("since", ["week"])[0])
+            if query.get("format", ["json"])[0] == "html":
+                return 200, RawResponse(render_report(data, "html").encode("utf-8"),
+                                        "text/html; charset=utf-8",
+                                        {"Content-Security-Policy": REPORT_CSP})
+            return 200, {"report": data}
+        if kind == "compare":
+            from ..run_reports import build_compare_report, find_job, render_run_report
+            refs = [r.strip() for v in query.get("jobs", []) for r in v.split(",") if r.strip()]
+            jobs = []
+            for ref in refs:
+                job = find_job(self.runner, ref)
+                if job is None:
+                    return 404, {"error": f"Job '{ref}' not found"}
+                if job.id not in [j.id for j in jobs]:
+                    jobs.append(job)
+            if len(jobs) < 2:
+                return 400, {"error": "Pass at least two different jobs: ?jobs=id1,id2"}
+            data = build_compare_report(self.runner, jobs)
+            if query.get("format", ["json"])[0] == "html":
+                return 200, RawResponse(render_run_report(data, "html").encode("utf-8"),
+                                        "text/html; charset=utf-8",
+                                        {"Content-Security-Policy": REPORT_CSP})
+            return 200, {"report": data}
+        return 404, {"error": "Unknown report; use /api/reports/usage or /api/reports/compare"}
+
+    # -------------------------------------------------------------------------
+    # /api/watchdog
+    # -------------------------------------------------------------------------
+    def _handle_watchdog(self, method: str, sub_path: list[str], body: dict[str, Any]
+                         ) -> tuple[int, dict[str, Any]]:
+        from ..watchdog import OpsWatchdog
+
+        wd = OpsWatchdog(self.runner)
+        if not sub_path:
+            if method != "GET":
+                return 405, {"error": "Method Not Allowed"}
+            return 200, wd.status()
+        action = sub_path[0]
+        if method != "POST":
+            return 405, {"error": "Method Not Allowed"}
+        if action == "check":
+            only = body.get("account_id") or None
+            return 200, {"success": True, "results": wd.check_accounts(force=True, only=only)}
+        if action == "config":
+            def num(key: str) -> float | None:
+                v = body.get(key)
+                return None if v in (None, "") else float(v)
+            settings = wd.configure(auth_check_hours=num("auth_check_hours"),
+                                    digest_hours_before_reset=num("digest_hours_before_reset"))
+            return 200, {"success": True, "settings": settings}
+        if action == "digest":
+            if body.get("send"):
+                result = wd.send_digest(force=True)
+                if not result["sent"]:
+                    return 409, {"error": result["reason"]}
+                return 200, {"success": True, **result}
+            return 200, {"success": True, "sent": False, **wd.build_digest()}
+        return 404, {"error": "Endpoint Not Found"}
+
+    # -------------------------------------------------------------------------
+    # /api/notifications
+    # -------------------------------------------------------------------------
+    def _notifier(self) -> Any:
+        from ..notifications import Notifier
+
+        n = Notifier(self.storage.base_dir / "notifications.json")
+        n.load_env()
+        return n
+
+    def _notification_config(self, notifier: Any) -> dict[str, Any]:
+        """Masked settings only: bot tokens and webhook URLs never reach the browser."""
+        return {**notifier.public_config(), "command_allowed": self.allow_command_config}
+
+    def _handle_notifications(self, method: str, sub_path: list[str], body: dict[str, Any]
+                              ) -> tuple[int, dict[str, Any]]:
+        from ..notifications import CHANNELS, get_notifier
+
+        notifier = self._notifier()
+        if not sub_path:
+            if method != "GET":
+                return 405, {"error": "Method Not Allowed"}
+            return 200, self._notification_config(notifier)
+        channel = sub_path[0]
+        if len(sub_path) != 1:
+            return 404, {"error": "Endpoint Not Found"}
+        if method == "DELETE":
+            if channel not in CHANNELS:
+                return 404, {"error": f"Unknown channel '{channel}'"}
+            if channel == "command" and not self.allow_command_config:
+                return 403, {"error": "The command channel can only be changed from the CLI or a "
+                                      "panel bound to 127.0.0.1."}
+            if not notifier.remove_channel(channel):
+                return 404, {"error": f"Channel '{channel}' is not configured"}
+        elif method != "POST":
+            return 405, {"error": "Method Not Allowed"}
+        elif channel == "telegram":
+            notifier.configure_telegram(str(body.get("bot_token") or ""), str(body.get("chat_id") or ""))
+        elif channel == "webhook":
+            notifier.configure_webhook(str(body.get("url") or ""))
+        elif channel == "command":
+            if not self.allow_command_config:
+                return 403, {"error": "The command channel can only be changed from the CLI or a "
+                                      "panel bound to 127.0.0.1."}
+            notifier.configure_command(str(body.get("run") or ""))
+        elif channel == "events":
+            events = body.get("events")
+            if not isinstance(events, list):
+                return 400, {"error": "'events' must be a list"}
+            notifier.set_events([str(e) for e in events])
+        elif channel == "test":
+            results = notifier.test()
+            return 200, {"success": all(r.get("ok") for r in results), "results": results}
+        else:
+            return 404, {"error": "Endpoint Not Found"}
+        # Use the new settings for runs this server watches (the worker reloads every tick).
+        self.runner.notifier = get_notifier(self.storage.base_dir / "notifications.json")
+        return 200, {"success": True, **self._notification_config(self._notifier())}
+
+    # -------------------------------------------------------------------------
+    # /api/datasets
+    # -------------------------------------------------------------------------
+    def _dataset_account(self, ref: str | None, account_id: str | None) -> Any:
+        from ..datasets import parse_dataset_ref
+
+        mgr = self.account_manager
+        if account_id:
+            acc = mgr.get_account(account_id)
+            if acc is None:
+                raise ValueError(f"Account '{account_id}' not found.")
+            return acc
+        if ref and "/" in ref:
+            owner, _ = parse_dataset_ref(ref)
+            acc = mgr.get_account(owner)
+            if acc is None:
+                raise ValueError(f"No account '{owner}' here to upload as; choose an account.")
+            return acc
+        acc = mgr.get_active_account()
+        if acc is None:
+            raise ValueError("No active account; choose an account.")
+        return acc
+
+    def _handle_datasets(self, method: str, sub_path: list[str], query: dict[str, list[str]],
+                         body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        from ..datasets import DatasetManager, slug_for_dir
+
+        action = sub_path[0] if sub_path else ""
+        if action == "status" and method == "GET":
+            ref = (query.get("ref", [""])[0] or "").strip()
+            if not ref:
+                return 400, {"error": "Pass ?ref=owner/slug"}
+            account = self._dataset_account(ref, query.get("account_id", [None])[0])
+            if "/" not in ref:
+                ref = f"{account.username}/{ref}"
+            state = DatasetManager(self.runner).status(ref, account)
+            return 200, {"ref": ref, "exists": state is not None, "status": state,
+                         "username": account.username}
+        if action == "sync" and method == "POST":
+            folder = str(body.get("path") or "").strip()
+            if not folder:
+                return 400, {"error": "Missing 'path' (a folder on the server's machine)"}
+            if not Path(folder).expanduser().is_dir():
+                return 404, {"error": f"Folder '{folder}' not found"}
+            ref = (body.get("slug") or "").strip() or None
+            account = self._dataset_account(ref, body.get("account_id") or None)
+            if not ref:
+                ref = f"{account.username}/{slug_for_dir(folder)}"
+            elif "/" not in ref:
+                ref = f"{account.username}/{ref}"
+            try:
+                result = DatasetManager(self.runner).sync(
+                    str(Path(folder).expanduser()), ref, account, title=body.get("title") or None,
+                    message=body.get("message") or "Synced from the KaggleFleet web panel",
+                    wait=bool(body.get("wait", True)))
+            except (RuntimeError, OSError) as e:
+                return 502, {"error": f"Dataset sync failed: {e}"}
+            return 201, {"success": True, "dataset": result}
+        return 404, {"error": "Use GET /api/datasets/status or POST /api/datasets/sync"}
+
+    # -------------------------------------------------------------------------
     # /api/runs
     # -------------------------------------------------------------------------
     def _handle_runs(
@@ -530,7 +866,14 @@ class ApiDispatcher:
                 limit = int(limit_str) if limit_str.isdigit() else 50
                 acc_filter = query.get("account", [None])[0]
                 jobs = self.runner.list_jobs(account_id=acc_filter, limit=limit)
-                return 200, {"jobs": [j.to_dict() for j in jobs]}
+                out = []
+                for j in jobs:
+                    d = j.to_dict()
+                    # From the stored log snippet only; no Kaggle call.
+                    d["progress"] = (parse_progress(j.last_log_snippet)
+                                     if j.status in (JobStatus.QUEUED, JobStatus.RUNNING) else None)
+                    out.append(d)
+                return 200, {"jobs": out}
 
             elif method == "POST":
                 # Launch a new run
@@ -548,12 +891,24 @@ class ApiDispatcher:
                     validate_stop_file(chain["chain_stop_file"])
                     options.params = chain_params(options.params, 1, chain["max_chains"], None)
 
-                # Resolve the account ("auto" picks one), run preflight checks, stage.
+                local_data = self._sources(body, "local_data")
+                synced: list[dict[str, Any]] = []
+                auto_routed = False
                 try:
+                    if local_data:
+                        auto_routed, synced = self._sync_local_data(options, local_data)
+                    # Resolve the account ("auto" picks one), run preflight checks, stage.
                     job = self.runner.submit_job(
                         options, chain_index=1 if chain["max_chains"] > 1 else None)
                 except PreflightError as e:
                     return 409, {"error": str(e), "preflight": e.checks}
+                except FileNotFoundError as e:
+                    return 404, {"error": str(e)}
+                except RuntimeError as e:
+                    return 502, {"error": f"Uploading local data failed: {e}"}
+                if auto_routed and not job.auto_routed:
+                    job.auto_routed = True
+                    self.runner.save_job(job)
 
                 # Push directly
                 job = self.runner.push_job(job.id, accelerator=accelerator, timeout=max_runtime)
@@ -570,6 +925,8 @@ class ApiDispatcher:
                         and not worker_status(self.storage.base_dir)["running"]):
                     self.runner.run_job_async(job.id, auto_download=True, poll_interval=10)
 
+                if synced:
+                    extra["datasets"] = synced
                 return 201, {"success": True, "job": job.to_dict(), **extra}
             else:
                 return 405, {"error": "Method Not Allowed"}
@@ -602,11 +959,26 @@ class ApiDispatcher:
 
             follow = query.get("follow", ["false"])[0].lower() in ["true", "1"]
             logs = self.runner.get_logs(job_id, follow=follow)
+            text = log_text(logs)
             return 200, {
                 "job_id": job.id,
                 "status": job.status,
                 "logs": logs,
+                "text": text,
+                "progress": parse_progress(text),
             }
+
+        # GET /api/runs/:id/files[?path=rel]  -- artifact browser
+        if len(sub_path) == 2 and sub_path[1] == "files":
+            if method != "GET":
+                return 405, {"error": "Method Not Allowed"}
+            return self._files(job_id, query.get("path", [""])[0])
+
+        # GET /api/runs/:id/report[?format=html|md|json]
+        if len(sub_path) == 2 and sub_path[1] == "report":
+            if method != "GET":
+                return 405, {"error": "Method Not Allowed"}
+            return self._run_report(job_id, query.get("format", ["json"])[0])
 
         # POST /api/runs/:id/download
         if len(sub_path) == 2 and sub_path[1] == "download":

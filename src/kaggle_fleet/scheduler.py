@@ -33,6 +33,7 @@ Phase 3 additions:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import socket
@@ -123,9 +124,17 @@ def chain_params(params: dict[str, Any] | None, index: int, total: int, slug: st
 
 
 def bridge_dataset_slug(job: JobRecord) -> str:
-    """Dataset slug that carries `job`'s outputs to another account."""
+    """
+    Dataset slug that carries `job`'s outputs to another account. Kaggle caps
+    slugs at 50 characters; sweep runs differ only at the end of their slug,
+    so a hash of the kernel id keeps truncated slugs distinct.
+    """
     slug = re.sub(r"[^a-z0-9-]+", "-", f"kfleet-{job.username}-{job.kernel_slug}".lower())
-    return re.sub(r"-+", "-", slug)[:50].strip("-")
+    slug = re.sub(r"-+", "-", slug).strip("-")
+    if len(slug) <= 50:
+        return slug
+    digest = hashlib.sha1(job.kernel_id.encode()).hexdigest()[:6]
+    return f"{slug[:43].strip('-')}-{digest}"
 
 
 class JobQueue:
@@ -135,6 +144,10 @@ class JobQueue:
         self.runner = runner
         self.storage = runner.storage
         self.owner = f"{socket.gethostname()}:{os.getpid()}"
+        # Shared with the worker so a chain doesn't wait for outputs that won't come.
+        self.downloads_enabled = True
+        self.max_download_attempts = 3
+        self._download_failures: dict[str, int] = {}
 
     # -- persistence -----------------------------------------------------------
 
@@ -169,6 +182,9 @@ class JobQueue:
                 if existing.id == item.id:
                     if existing.state != QueueState.PENDING:
                         return False
+                    # The dispatcher works from a snapshot taken at the start of a
+                    # (possibly long) tick; keep a priority changed meanwhile.
+                    item.priority = existing.priority
                     items[idx] = item
                     self._save_all(items)
                     return True
@@ -228,6 +244,8 @@ class JobQueue:
         """
         if on_failure not in ON_FAILURE_CHOICES:
             raise ValueError(f"on_failure must be one of {', '.join(ON_FAILURE_CHOICES)}.")
+        from .kaggle_runner import validate_slug
+        validate_slug(options.slug)
         max_chains = 1 if max_chains is None else int(max_chains)
         if not 1 <= max_chains <= MAX_CHAINS:
             raise ValueError(f"--max-chains must be between 1 and {MAX_CHAINS}.")
@@ -380,6 +398,25 @@ class JobQueue:
                 return item
         raise LookupError(f"Queue item '{item_id}' not found.")
 
+    def set_priority(self, item_id: str, priority: int) -> QueueItem:
+        """Change the priority of a PENDING item (higher is pushed first)."""
+        priority = int(priority)
+        if abs(priority) > 1_000_000:
+            raise ValueError("priority must be between -1000000 and 1000000")
+        with self.storage.transaction():
+            items = self._load()
+            for item in items:
+                if item.id != item_id:
+                    continue
+                if item.state != QueueState.PENDING:
+                    raise ValueError(f"Queue item '{item_id}' is {item.state}; only PENDING items "
+                                     "can be reordered.")
+                item.priority = priority
+                item.updated_at = utc_now_iso()
+                self._save_all(items)
+                return item
+        raise LookupError(f"Queue item '{item_id}' not found.")
+
     def clear(self, pending: bool = False) -> dict[str, int]:
         """
         Drop finished items (DISPATCHED, FAILED, SKIPPED, CANCELLED) from the
@@ -420,7 +457,10 @@ class JobQueue:
         state, job, reason = self._direct_dep_state(ref, items)
         if state != "done" or not follow_chain or ref in _seen:
             return state, job, reason
-        keys = {ref} | ({job.id} if job else set())
+        # Chunks record their parent as a queue item id; depending on a chunk's
+        # job id must follow the chain too.
+        keys = {ref} | ({job.id} if job else set()) | (
+            {job.queue_item_id} if job and job.queue_item_id else set())
         for nxt in items.values():
             if nxt.chain_parent in keys:
                 if nxt.chain_stopped or nxt.state == QueueState.CANCELLED:
@@ -657,18 +697,39 @@ class JobQueue:
         if prev is None:
             return "go"
         if not prev.output_dir:
-            if prev.auto_download:
+            if prev.auto_download and self.downloads_enabled and \
+                    self.download_failures(prev.id) < self.max_download_attempts:
                 self._wait(item, f"Waiting for the outputs of {prev.id} to download "
                                  f"(to look for {item.chain_stop_file}).")
                 return "wait"
+            # Outputs will not arrive (downloads off or failed): don't hang the chain.
             return "go"
-        if not (Path(prev.output_dir) / item.chain_stop_file).exists():
+        stop = Path(prev.output_dir) / item.chain_stop_file
+        if not self._fresh_output(stop, prev):
             return "go"
         item.state, item.chain_stopped = QueueState.SKIPPED, True
         item.last_error = (f"Chunk {item.chain_index - 1} ({prev.id}) wrote {item.chain_stop_file}; "
                            "the chain finished early.")
         self._update_if_pending(item)
         return "stop"
+
+    @staticmethod
+    def _fresh_output(path: Path, job: JobRecord) -> bool:
+        """
+        True when `path` exists and was downloaded for `job`. Every run of a
+        slug downloads into the same folder and `kernels output` never deletes
+        files, so a stop file left by an earlier run must not end this chain.
+        """
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return False
+        started = _parse(job.started_at)
+        return started is None or mtime >= started.timestamp() - 5
+
+    def download_failures(self, job_id: str) -> int:
+        """Failed unattended downloads of a job (set by the worker)."""
+        return self._download_failures.get(job_id, 0)
 
     def _bridge(self, jobs: list[JobRecord], account: Any) -> list[str]:
         """Upload each job's outputs as a private dataset of `account`. Returns dataset refs."""

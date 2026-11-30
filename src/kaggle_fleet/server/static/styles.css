@@ -308,3 +308,56 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .link-row { display: flex; gap: 8px; min-width: 0; }
 .link-row .input { flex: 1; min-width: 0; }
 .input.mono { font-family: var(--mono); font-size: 12px; }
+
+/* ---- Phase 4: queue tab, progress, artifact browser ---- */
+a.btn { text-decoration: none; }
+.ops-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
+.ops-card h3 { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.ops-card p { color: var(--text-2); font-size: 13px; }
+.ops-card .meta { margin-top: 8px; }
+.prio { display: inline-flex; align-items: center; gap: 4px; }
+.prio .btn { padding: 2px 4px; }
+.prio-val { min-width: 2ch; text-align: center; font-variant-numeric: tabular-nums; }
+.pl-list { display: grid; gap: 12px; }
+.pl-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pl-head h3 { font-size: 15px; font-weight: 700; }
+.pl-stages { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.pl-stage { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; background: var(--surface-2); }
+.job-progress { margin-top: 6px; min-width: 90px; }
+.job-progress .meter { height: 5px; }
+.job-progress .small { display: block; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 180px; }
+.progress-box { margin-bottom: 12px; }
+.metric-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.metric-chips span { font-family: var(--mono); font-size: 12px; padding: 2px 8px; border-radius: 99px; background: var(--surface-2); border: 1px solid var(--border); }
+.files-body { display: grid; grid-template-columns: minmax(200px, 300px) minmax(0, 1fr); gap: 16px; min-height: 360px; }
+.files-list { border: 1px solid var(--border); border-radius: 8px; overflow: auto; max-height: 62vh; }
+.files-list button { display: flex; width: 100%; gap: 8px; align-items: center; padding: 7px 10px; border: 0; border-bottom: 1px solid var(--border); background: transparent; color: var(--text); text-align: left; cursor: pointer; font-size: 12px; }
+.files-list button:hover, .files-list button.selected { background: var(--accent-soft); }
+.files-list .fname { flex: 1; min-width: 0; font-family: var(--mono); word-break: break-all; }
+.files-list .fsize { color: var(--text-3); white-space: nowrap; }
+.files-preview { min-width: 0; overflow: auto; max-height: 62vh; }
+.files-preview img { max-width: 100%; height: auto; background: #fff; border-radius: 6px; border: 1px solid var(--border); }
+.files-preview pre { min-height: 0; }
+.files-preview table { font-size: 12px; }
+@media (max-width: 760px) {
+  .ops-grid, .files-body { grid-template-columns: 1fr; }
+  .files-list { max-height: 30vh; }
+}
+
+/* ---- settings tab, launch modes ---- */
+.settings-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.settings-col { display: grid; gap: 16px; }
+.form.compact { gap: 10px; margin-bottom: 6px; }
+.ops-card .section-title { margin-top: 16px; }
+.channel-list { display: grid; gap: 6px; margin-bottom: 4px; }
+.channel { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); font-size: 13px; }
+.channel .mono { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+.event-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
+.event-grid label { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+.wd-accounts { display: grid; gap: 4px; margin-top: 12px; font-size: 13px; }
+.wd-accounts div { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.small-box { min-height: 0; max-height: 260px; margin-top: 12px; }
+details.more { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+details.more summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--text-2); }
+details.more[open] summary { margin-bottom: 12px; }
+@media (max-width: 980px) { .settings-grid { grid-template-columns: 1fr; } }

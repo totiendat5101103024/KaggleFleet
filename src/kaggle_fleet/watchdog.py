@@ -1,0 +1,323 @@
+"""
+Proactive checks run by the background worker (`kfleet worker` / `kfleet serve`):
+
+* **Sign-in watchdog.** Every `auth_check_hours` each account is probed with a
+  cheap read-only call (`kaggle kernels list --mine --page-size 1`). When
+  Kaggle rejects the credentials, the account is marked `invalid` (so
+  `--account auto` and the queue stop picking it) and a `TOKEN_INVALID`
+  notification is sent once, before a queued run fails on it. Network errors
+  and rate limits say nothing about the sign-in, so they never change the
+  account's status.
+* **Quota digest.** `digest_hours_before_reset` hours before the weekly quota
+  reset, one `QUOTA_DIGEST` notification lists the estimated unused GPU hours
+  per account, so team quota does not go to waste.
+
+Settings and the last results live in `<state dir>/watchdog.json` (mode 0600).
+It holds no credentials.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Any
+
+from .kaggle_runner import quota_info
+from .models import QueueState, utc_now_iso
+
+if TYPE_CHECKING:
+    from .kaggle_runner import KaggleRunner
+
+WATCHDOG_FILE = "watchdog.json"
+DEFAULT_SETTINGS = {"auth_check_hours": 6.0, "digest_hours_before_reset": 24.0}
+MIN_AUTH_CHECK_HOURS = 0.25
+
+# Probe output that means "could not ask", not "credentials rejected".
+_TRANSIENT = ("timed out", "timeout", "connection", "temporary failure", "name resolution",
+              "max retries", "network is unreachable", "too many requests", "429", "500 ",
+              "502", "503", "504", "service unavailable", "bad gateway")
+_AUTH = ("401", "403", "unauthorized", "unauthenticated", "forbidden", "invalid_grant",
+         "invalid credentials", "could not find kaggle.json", "credentials",
+         "authenticate", "token")
+
+
+def _parse(ts: Any) -> datetime | None:
+    if not isinstance(ts, str) or not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def classify_probe(returncode: int, output: str) -> str:
+    """'valid', 'invalid' (Kaggle rejected the sign-in) or 'unknown' (couldn't tell)."""
+    if returncode == 0:
+        return "valid"
+    lower = (output or "").lower()
+    if any(p in lower for p in _TRANSIENT):
+        return "unknown"
+    if any(p in lower for p in _AUTH):
+        return "invalid"
+    return "unknown"
+
+
+class OpsWatchdog:
+    """Sign-in watchdog and quota digest. `tick()` is cheap when nothing is due."""
+
+    def __init__(self, runner: KaggleRunner) -> None:
+        self.runner = runner
+        self.storage = runner.storage
+        self.path = self.storage.base_dir / WATCHDOG_FILE
+
+    # -- state -----------------------------------------------------------------
+
+    def _load(self) -> dict[str, Any]:
+        doc = self.storage._safe_read(self.path, dict)
+        if not isinstance(doc, dict):
+            doc = {}
+        doc.setdefault("settings", {})
+        doc.setdefault("accounts", {})
+        doc.setdefault("digest", {})
+        return doc
+
+    def _save(self, doc: dict[str, Any]) -> None:
+        self.storage._atomic_write(self.path, doc, mode=0o600)
+
+    def settings(self) -> dict[str, float]:
+        stored = self._load()["settings"]
+        out = dict(DEFAULT_SETTINGS)
+        for key in DEFAULT_SETTINGS:
+            try:
+                if key in stored:
+                    out[key] = max(0.0, float(stored[key]))
+            except (TypeError, ValueError):
+                pass
+        return out
+
+    def configure(self, auth_check_hours: float | None = None,
+                  digest_hours_before_reset: float | None = None) -> dict[str, float]:
+        """Change settings; 0 turns a check off."""
+        with self.storage.transaction():
+            doc = self._load()
+            if auth_check_hours is not None:
+                v = float(auth_check_hours)
+                if v < 0 or (0 < v < MIN_AUTH_CHECK_HOURS):
+                    raise ValueError(f"auth check interval must be 0 (off) or at least "
+                                     f"{MIN_AUTH_CHECK_HOURS} hours")
+                doc["settings"]["auth_check_hours"] = v
+            if digest_hours_before_reset is not None:
+                v = float(digest_hours_before_reset)
+                if not 0 <= v <= 167:
+                    raise ValueError("digest lead time must be between 0 (off) and 167 hours")
+                doc["settings"]["digest_hours_before_reset"] = v
+            self._save(doc)
+        return self.settings()
+
+    # -- sign-in watchdog ------------------------------------------------------
+
+    def probe(self, account: Any) -> tuple[str, str]:
+        """(state, message) for one account. One read-only Kaggle call; never raises."""
+        try:
+            proc = self.runner.account_manager.run_kaggle(
+                account, ["kernels", "list", "--mine", "--page-size", "1"], timeout=30)
+        except Exception as e:
+            return "unknown", f"probe failed: {e}"
+        out = (proc.stderr or proc.stdout or "").strip()
+        state = classify_probe(proc.returncode, out)
+        if state == "valid":
+            return state, "sign-in works"
+        last = out.splitlines()[-1][:300] if out else f"exit code {proc.returncode}"
+        return state, last
+
+    def _pending_items_for(self, account: Any) -> int:
+        try:
+            items = self.storage.load_queue().get("items", [])
+        except Exception:
+            return 0
+        return sum(1 for i in items if i.get("state") == QueueState.PENDING
+                   and (i.get("options") or {}).get("account_id") in (account.id, account.username))
+
+    def check_accounts(self, now: datetime | None = None, force: bool = False,
+                       only: str | None = None) -> list[dict[str, Any]]:
+        """
+        Probe every account that is due (all of them with `force`, or just
+        `only`). Returns one result per probed account.
+        """
+        now = now or datetime.now(timezone.utc)
+        every = self.settings()["auth_check_hours"]
+        if not force and every <= 0:
+            return []
+        mgr = self.runner.account_manager
+        accounts = mgr.list_accounts()
+        if only:
+            acc = mgr.get_account(only)
+            if acc is None:
+                raise ValueError(f"Account '{only}' not found.")
+            accounts = [acc]
+
+        state_doc = self._load()["accounts"]
+        results = []
+        for acc in accounts:
+            prev = state_doc.get(acc.id) or {}
+            marked_by_us = bool(prev.get("marked_invalid"))
+            last = _parse(prev.get("last_checked_at"))
+            if not force and last and now - last < timedelta(hours=every):
+                continue
+            state, message = self.probe(acc)
+            result = {"account_id": acc.id, "username": acc.username, "result": state,
+                      "message": message, "previous_status": acc.status, "status": acc.status,
+                      "alerted": False}
+            if state == "invalid" and acc.status != "invalid":
+                mgr.update_account(acc.id, status="invalid")
+                result["status"] = "invalid"
+                result["alerted"] = self._alert_invalid(acc, message)
+                marked_by_us = True
+            elif state == "valid" and acc.status == "invalid" and marked_by_us:
+                # Only undo an `invalid` this watchdog set. The probe can't see an
+                # identity mismatch (credentials leaking from another account),
+                # which `kfleet account test` marks invalid; that must stick.
+                mgr.update_account(acc.id, status="valid")
+                result["status"] = "valid"
+                marked_by_us = False
+            elif state == "valid" and acc.status == "invalid":
+                result["message"] = ("sign-in works, but the account was marked invalid by an account "
+                                     "test; run `kfleet account test` to re-check it")
+            results.append(result)
+            with self.storage.transaction():
+                doc = self._load()
+                doc["accounts"][acc.id] = {"username": acc.username, "last_checked_at": now.isoformat(),
+                                           "result": state, "message": result["message"][:300],
+                                           "marked_invalid": marked_by_us}
+                self._save(doc)
+        return results
+
+    def _alert_invalid(self, account: Any, message: str) -> bool:
+        notifier = self.runner.notifier
+        if not notifier:
+            return False
+        pending = self._pending_items_for(account)
+        text = (f"The Kaggle sign-in for @{account.username} stopped working ({message}). "
+                f"KaggleFleet will not push runs to it until it is fixed. "
+                f"Sign in again with `kfleet account login` (or replace its API key), then "
+                f"`kfleet account test {account.username}`.")
+        if pending:
+            text += f" {pending} queued run(s) are waiting for this account."
+        try:
+            from .notifications import NotificationEvent
+            notifier.send(NotificationEvent(event_type="TOKEN_INVALID", message=text,
+                                            username=account.username))
+            return True
+        except Exception:
+            return False
+
+    # -- quota digest ----------------------------------------------------------
+
+    def build_digest(self, now: datetime | None = None) -> dict[str, Any]:
+        """Unused GPU hours per account this quota week (estimate) and a message for it."""
+        from .reports import build_usage_report
+
+        now = now or datetime.now(timezone.utc)
+        report = build_usage_report(self.runner, since="week", now=now)
+        rows = [r for r in report["accounts"] if not r["deleted"]]
+        left_total = round(sum(r["gpu_hours_left"] or 0 for r in rows), 1)
+        quota_total = round(sum(r["gpu_quota_hours"] or 0 for r in rows), 1)
+        secs = report["quota_resets_in_seconds"]
+        reset = report["quota_reset_at"][:16].replace("T", " ")
+        lines = [f"Kaggle GPU quota resets in {secs // 3600}h {secs % 3600 // 60:02d}m "
+                 f"({reset} UTC). Unused this week (estimate): {left_total:.1f} of "
+                 f"{quota_total:.0f} GPU hours."]
+        for r in sorted(rows, key=lambda r: -(r["gpu_hours_left"] or 0)):
+            flag = " (sign-in invalid)" if self._status_of(r["account_id"]) == "invalid" else ""
+            busy = f", {r['active_jobs']} running" if r["active_jobs"] else ""
+            lines.append(f"  @{r['username']}: {r['gpu_hours_left'] or 0:.1f} h left "
+                         f"({r['gpu_hours']:.1f} used{busy}){flag}")
+        lines.append("Hours are estimated from runs launched through KaggleFleet.")
+        return {"quota_window_start": report["quota_window_start"],
+                "quota_reset_at": report["quota_reset_at"],
+                "gpu_hours_left": left_total, "gpu_quota_hours": quota_total,
+                "accounts": [{"username": r["username"], "gpu_hours": r["gpu_hours"],
+                              "gpu_hours_left": r["gpu_hours_left"], "active_jobs": r["active_jobs"]}
+                             for r in rows],
+                "message": "\n".join(lines)}
+
+    def _status_of(self, account_id: str) -> str | None:
+        acc = self.runner.account_manager.get_account(account_id)
+        return acc.status if acc else None
+
+    def digest_due(self, now: datetime | None = None) -> bool:
+        now = now or datetime.now(timezone.utc)
+        hours = self.settings()["digest_hours_before_reset"]
+        if hours <= 0:
+            return False
+        q = quota_info(now)
+        reset = _parse(q["quota_reset_at"])
+        if reset is None or now < reset - timedelta(hours=hours):
+            return False
+        return self._load()["digest"].get("last_window") != q["quota_window_start"]
+
+    def send_digest(self, now: datetime | None = None, force: bool = False) -> dict[str, Any]:
+        """Send the digest if it is due (or `force`). Returns what happened."""
+        now = now or datetime.now(timezone.utc)
+        if not force and not self.digest_due(now):
+            return {"sent": False, "reason": "not due"}
+        notifier = self.runner.notifier
+        if not notifier:
+            return {"sent": False, "reason": "no notification channel configured"}
+        digest = self.build_digest(now)
+        from .notifications import NotificationEvent
+        try:
+            results = notifier.send(NotificationEvent(event_type="QUOTA_DIGEST",
+                                                      message=digest["message"]), force=force)
+        except Exception as e:
+            results = [{"channel": "?", "ok": False, "error": str(e)}]
+        with self.storage.transaction():
+            doc = self._load()
+            # Marked even when a channel failed, so a broken webhook is not retried every tick.
+            doc["digest"] = {"last_window": digest["quota_window_start"], "sent_at": utc_now_iso()}
+            self._save(doc)
+        return {"sent": True, "results": results if isinstance(results, list) else [], **digest}
+
+    # -- worker hook / status ----------------------------------------------------
+
+    def tick(self, now: datetime | None = None) -> dict[str, Any]:
+        """Called by the worker every tick. Does nothing until a check is due."""
+        now = now or datetime.now(timezone.utc)
+        out: dict[str, Any] = {"auth_checks": self.check_accounts(now)}
+        if self.digest_due(now):
+            out["digest"] = self.send_digest(now)
+        return out
+
+    def status(self, now: datetime | None = None) -> dict[str, Any]:
+        """Settings, last results and next due times. Safe for `--json` and `/api/*`."""
+        now = now or datetime.now(timezone.utc)
+        doc = self._load()
+        settings = self.settings()
+        every = settings["auth_check_hours"]
+        accounts = []
+        for acc in self.runner.account_manager.list_accounts():
+            st = doc["accounts"].get(acc.id) or {}
+            last = _parse(st.get("last_checked_at"))
+            nxt = None
+            if every > 0:
+                nxt = (last + timedelta(hours=every)).isoformat() if last else now.isoformat()
+            accounts.append({"account_id": acc.id, "username": acc.username, "status": acc.status,
+                             "last_checked_at": st.get("last_checked_at"),
+                             "last_result": st.get("result"), "last_message": st.get("message"),
+                             "next_check_at": nxt})
+        q = quota_info(now)
+        hours = settings["digest_hours_before_reset"]
+        reset = _parse(q["quota_reset_at"])
+        sent_this_week = doc["digest"].get("last_window") == q["quota_window_start"]
+        next_digest = None
+        if hours > 0 and reset is not None:
+            at = reset - timedelta(hours=hours)
+            if sent_this_week:
+                at += timedelta(days=7)
+            next_digest = max(at, now).isoformat()
+        return {"settings": settings, "accounts": accounts,
+                "digest": {"last_sent_at": doc["digest"].get("sent_at"),
+                           "sent_this_week": sent_this_week, "next_digest_at": next_digest,
+                           "quota_reset_at": q["quota_reset_at"]},
+                "notifications_configured": bool(self.runner.notifier),
+                "state_file": str(self.path)}
