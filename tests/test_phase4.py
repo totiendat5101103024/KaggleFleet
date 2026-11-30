@@ -208,7 +208,7 @@ class TestReportCli(Phase4Base):
         target = self.tmp / "reports" / "r.html"
         code, data = self.cli_json("report", "run", "exp", "-f", "html", "-o", str(target))
         self.assertEqual(code, 0)
-        self.assertEqual(data["output_file"], str(target))
+        self.assertEqual(data["output_file"], str(target.resolve()))
         self.assertIn("data:image/png;base64,", target.read_text())
 
     def test_report_run_errors_and_send(self):

@@ -311,7 +311,7 @@ class TestWorker(Phase2Base):
         self.assertEqual([d["job_id"] for d in summary["downloaded"]], [job.id])
         done = self.runner.get_job(job.id)
         self.assertEqual(done.status, JobStatus.DOWNLOADED)
-        self.assertEqual(done.output_dir, str(self.tmp / "out" / "train"))
+        self.assertEqual(done.output_dir, str((self.tmp / "out" / "train").resolve()))
         self.assertEqual(done.runtime_seconds, 30.0)
         self.assertEqual(self.runner.get_job(no_dl.id).status, JobStatus.COMPLETE)
         self.assertEqual(w.tick()["polled"], 0)                    # nothing active any more
