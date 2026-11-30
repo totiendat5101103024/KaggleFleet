@@ -22,6 +22,7 @@ import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Any
 from urllib.parse import urlparse
 
@@ -308,6 +309,12 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     response is still being written. That is normal, so it is not worth the
     traceback that socketserver prints by default.
     """
+
+    def server_bind(self) -> None:
+        """Bind without HTTPServer's potentially blocking reverse-DNS lookup."""
+        TCPServer.server_bind(self)
+        self.server_name = self.server_address[0]
+        self.server_port = self.server_address[1]
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc = sys.exc_info()[1]
