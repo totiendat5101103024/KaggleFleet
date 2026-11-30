@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import io
 import json
+import socket
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from http.server import BaseHTTPRequestHandler
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
@@ -425,3 +427,12 @@ class TestQuietServerErrors(unittest.TestCase):
 
     def test_other_errors_still_reported(self) -> None:
         self.assertIn("ValueError", self._handle(ValueError("boom")))
+
+    def test_server_bind_does_not_resolve_hostname(self) -> None:
+        with patch.object(socket, "getfqdn", side_effect=AssertionError("unexpected DNS lookup")):
+            server = _QuietThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+        try:
+            self.assertEqual(server.server_name, "127.0.0.1")
+            self.assertGreater(server.server_port, 0)
+        finally:
+            server.server_close()
