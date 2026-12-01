@@ -349,35 +349,54 @@ class TestHttpServerAndApi(unittest.TestCase):
         self.assertGreaterEqual(len(data["cell_preview"]), 1)
 
     def test_api_runs_lifecycle(self) -> None:
-        # POST /api/runs (mock push)
         with patch("subprocess.run") as mock_push:
-            mock_push.return_value = MagicMock(returncode=0, stdout="Kernel pushed", stderr="")
-            status, data = self._request("/api/runs", method="POST", data={
+            mock_push.return_value = MagicMock(
+                returncode=0, stdout="Kernel pushed", stderr=""
+            )
+
+            status, review = self._request("/api/preflight", method="POST", data={
                 "notebook": "01_sample.ipynb",
                 "accelerator": "NvidiaTeslaT4",
                 "enable_gpu": True,
                 "auto_download": False,
             })
-            self.assertEqual(status, 201)
+            self.assertEqual(status, 200, review)
+            self.assertTrue(review["ok"], review)
+
+            status, data = self._request(
+                f"/api/confirmations/{review['confirmation_id']}/confirm",
+                method="POST",
+                data={"token": review["token"]},
+            )
+            self.assertEqual(status, 201, data)
+
             job = data["job"]
             job_id = job["id"]
             self.assertEqual(job["status"], JobStatus.RUNNING)
 
-        # GET /api/runs
+            pushes = [
+                call for call in mock_push.call_args_list
+                if call.args and isinstance(call.args[0], list)
+                and call.args[0][1:3] == ["kernels", "push"]
+            ]
+            self.assertEqual(len(pushes), 1)
+
         status, data = self._request("/api/runs")
         self.assertEqual(status, 200)
         self.assertGreaterEqual(len(data["jobs"]), 1)
 
-        # GET /api/runs/:id
         with patch("subprocess.run") as mock_status:
-            mock_status.return_value = MagicMock(returncode=0, stdout="Your kernel has completed", stderr="")
+            mock_status.return_value = MagicMock(
+                returncode=0, stdout="Your kernel has completed", stderr=""
+            )
             status, data = self._request(f"/api/runs/{job_id}?refresh=true")
             self.assertEqual(status, 200)
             self.assertEqual(data["job"]["status"], JobStatus.COMPLETE)
 
-        # GET /api/runs/:id/logs
         with patch("subprocess.run") as mock_logs:
-            mock_logs.return_value = MagicMock(returncode=0, stdout="Sample execution logs...", stderr="")
+            mock_logs.return_value = MagicMock(
+                returncode=0, stdout="Sample execution logs...", stderr=""
+            )
             status, data = self._request(f"/api/runs/{job_id}/logs")
             self.assertEqual(status, 200)
             self.assertIn("Sample execution logs", data["logs"])

@@ -40,12 +40,52 @@ Account objects never include credentials: `credentials` is always `{}`.
 | GET | `/api/notebooks` | Discovered notebooks (`?path=DIR` to scan another directory) |
 | GET | `/api/notebooks/:name` | Metadata plus a preview of the first 5 cells |
 
+## Confirmed Save & Run All
+
+The Experiment Controller uses a two-step flow. `POST /api/runs` is disabled (410); it cannot be used to bypass the confirmation boundary.
+
+| Method | Path | Body | Description |
+|---|---|---|---|
+| POST | `/api/preflight` | Notebook and run options | Read-only checks and a short-lived, single-use confirmation token; no job is submitted |
+| GET | `/api/confirmations` | | Confirmation records with tokens redacted |
+| GET | `/api/confirmations/:id` | | One confirmation with its token redacted |
+| GET | `/api/confirmations/recovery-required` | | Ambiguous submissions and orphaned reservations requiring operator review; tokens are redacted |
+| POST | `/api/confirmations/:id/confirm` | `{"token": "..."}` | Consume the confirmation and submit once |
+| POST | `/api/confirmations/:id/cancel` | `{}` | Cancel an unconsumed pending confirmation |
+| POST | `/api/confirmations/:id/reconcile` | See below | Manually resolve an ambiguous outcome; this never submits a run |
+
+A `202` response from `confirm` means the result is uncertain. Do not retry. Inspect the exact kernel's Kaggle version history. If no run was created, the operator can send:
+
+```json
+{
+  "resolution": "not_submitted",
+  "acknowledgement": "I_VERIFIED_NO_RUN_ON_KAGGLE",
+  "note": "Checked the exact kernel version history; no matching run exists."
+}
+```
+
+If a run exists, it can be attached to the local UNKNOWN job only after the operator inspects that exact kernel and version and submits:
+
+```json
+{
+  "resolution": "submitted",
+  "acknowledgement": "I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+  "remote_version_id": "123456789",
+  "observed_status": "RUNNING",
+  "note": "Checked this exact kernel version page in Kaggle UI; it is running."
+}
+```
+
+`remote_version_id` must be the numeric Kaggle version ID. `observed_status` must be `SUBMITTED`, `QUEUED`, `RUNNING`, `COMPLETE`, `ERROR` or `CANCELLED`. The local job must be linked to the same confirmation, account, notebook and kernel. A different version cannot later be attached to that job. Repeated attestation may update the observed state for the same version while the job is non-terminal; terminal states cannot be moved backwards.
+
+This submitted resolution is an operator attestation, not an automated Kaggle verification. Because the current CLI status, logs, output and delete commands address the latest kernel version rather than a pinned version, those operations remain disabled for operator-attested jobs. The exact version ID and evidence note are retained in the confirmation history. An orphaned confirmation without a local job record cannot be resolved as submitted; keep its target blocked and investigate/restore local job storage.
+
 ## Runs
 
 | Method | Path | Body / query | Description |
 |---|---|---|---|
 | GET | `/api/runs` | `?limit=50&account=<id>` | Jobs, newest first |
-| POST | `/api/runs` | see below | Stage and push a notebook, then watch it in the background |
+| POST | `/api/runs` | | Disabled (410); use the confirmed Save & Run All flow above |
 | GET | `/api/runs/:id` | `?refresh=1` | One job. Queued or running jobs are refreshed from Kaggle automatically. |
 | GET | `/api/runs/:id/logs` | | Kernel logs: raw `logs`, plain `text` and parsed `progress` |
 | GET | `/api/runs/:id/logs/stream` | | Live logs as Server-Sent Events (see below) |
@@ -81,47 +121,9 @@ after 30 minutes. At most 4 streams can be open at once (`429` otherwise).
 `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox`, so the
 page cannot run scripts. `json` returns `{"report": {...}}` and `md` also has `rendered`.
 
-`POST /api/runs` body:
-
-```jsonc
-{
-  "notebook": "02_train.ipynb",
-  "account_id": "bob",          // or "auto"
-  "strip_outputs": false,
-  "force": false,
-  "accelerator": "NvidiaTeslaT4",
-  "enable_gpu": true,
-  "enable_internet": true,
-  "auto_download": true,
-  "max_runtime_hours": 4,
-  "dataset_sources": ["bob/preprocessed-data"],
-  "title": "optional",
-  "slug": "optional",
-  "params": {"lr": 0.0003, "seed": 1},   // notebook variables injected into the uploaded copy
-  "max_chains": 1,                        // >1: queue the next chunk (needs a worker)
-  "stop_file": "DONE"                     // with max_chains: stop early once a chunk writes it
-}
-```
-
-With `max_chains` above 1, the response also has `next_chunk`, the queue item id of chunk 2.
-
-`params` may also be a list of `"NAME=VALUE"` strings, parsed like `--param` (`["lr=3e-4"]` gives the
-number `0.0003`). `"local_data": ["/path/to/folder"]` uploads each folder as a private dataset of the run's
-account and attaches it, after preflight passes (like `run push --local-data`); the response then has
-`datasets`. `"bridge_outputs": true` on `/api/queue` implies `attach_outputs`, as `--bridge` does.
-
-It returns `201 {"success": true, "job": {...}}`. The background worker (in `kfleet serve`, or a separate
-`kfleet worker`) then polls the run and, if `auto_download` is set, downloads its outputs. If Kaggle rejects the push, the job comes back with
-`"status": "ERROR"` and an `error_message`.
-
-`"account_id": "auto"` lets the server pick the account: valid, fewer than 2 active runs, and the most
-estimated quota left. The job then has `"auto_routed": true`.
-
-Preflight checks run before anything is pushed. If one fails, the response is
-`409 {"error": "...", "preflight": [{"level": "error", "code": "no_code", "message": "..."}]}` and no
-quota is used. The codes are `notebook_invalid`, `no_code`, `account_invalid`, `account_busy`,
-`quota_exhausted`, `params_invalid`, plus the warnings `quota_low` and `large_outputs`. Send `"force": true` to push anyway.
-Warnings and forced checks are returned in `job.preflight_warnings`.
+Direct submission through `POST /api/runs` is intentionally disabled so a caller cannot skip the
+Preflight → Review → Confirm boundary. The endpoint returns `410` with the confirmation workflow path.
+Queued runs continue to use the separate `/api/queue` API below.
 
 ## Queue
 
@@ -137,7 +139,7 @@ has a free session. See the README's "Queue and background worker" section for t
 | DELETE | `/api/queue/:id` | | Cancel a `PENDING` item (`409` if it was already pushed) |
 | POST | `/api/queue/:id/priority` | `{"priority": 3}` | Change a `PENDING` item's priority (`400` otherwise) |
 
-`POST /api/queue` takes the same body as `POST /api/runs` plus:
+`POST /api/queue` accepts the standard run options plus queue-specific fields:
 
 ```jsonc
 {

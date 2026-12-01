@@ -680,17 +680,46 @@ class TestApi(Phase3Base):
 
     def test_queue_and_runs_accept_params_and_chains(self):
         code, body = self.api.dispatch("POST", "/api/queue", body_data={
-            "notebook": "tune.ipynb", "params": {"lr": 0.3}, "max_chains": 2})
+            "notebook": "tune.ipynb",
+            "params": {"lr": 0.3},
+            "max_chains": 2,
+        })
         self.assertEqual(code, 201, body)
         self.assertEqual(body["item"]["options"]["params"], {"lr": 0.3})
         self.assertEqual(body["item"]["max_chains"], 2)
+
         code, body = self.api.dispatch("POST", "/api/queue", body_data={
-            "notebook": "tune.ipynb", "params": {"bad key": 1}})
+            "notebook": "tune.ipynb",
+            "params": {"bad key": 1},
+        })
         self.assertEqual(code, 400)
-        code, body = self.api.dispatch("POST", "/api/runs", body_data={
-            "notebook": "tune.ipynb", "max_chains": 2})
-        self.assertEqual(code, 201, body)
-        self.assertEqual(self.item(body["next_chunk"]).chain_parent, body["job"]["id"])
+
+        # Save & Run All is a single-run confirmation, not a chain.
+        code, body = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "tune.ipynb",
+            "max_chains": 2,
+            "auto_download": False,
+        })
+        self.assertEqual(code, 422, body)
+        self.assertIn("exactly one run", body["error"])
+
+        code, prepared = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "tune.ipynb",
+            "max_chains": 1,
+            "params": {"lr": 0.3},
+            "auto_download": False,
+        })
+        self.assertEqual(code, 200, prepared)
+        self.assertTrue(prepared["ok"], prepared)
+
+        code, submitted = self.api.dispatch(
+            "POST",
+            f"/api/confirmations/{prepared['confirmation_id']}/confirm",
+            body_data={"token": prepared["token"]},
+        )
+        self.assertEqual(code, 201, submitted)
+        self.assertEqual(submitted["job"]["params"], {"lr": 0.3})
+        self.assertNotIn("next_chunk", submitted)
 
     def test_pipeline_endpoints(self):
         defn = {"name": "api", "stages": [{"id": "a", "notebook": "train.ipynb"},

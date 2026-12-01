@@ -309,21 +309,51 @@ class TestApiPhase1(Phase1Base):
     @patch("subprocess.run", return_value=PUSH_OK)
     def test_auto_account_and_preflight_conflict(self, run):
         self.add_job(self.alice, status=JobStatus.COMPLETE, hours=3)
-        status, body = self.api.dispatch("POST", "/api/runs", body_data={
-            "notebook": "train.ipynb", "account_id": "auto", "strip_outputs": True})
+
+        status, prepared = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "train.ipynb",
+            "account_id": "auto",
+            "strip_outputs": True,
+            "auto_download": False,
+        })
+        self.assertEqual(status, 200, prepared)
+        self.assertTrue(prepared["ok"], prepared)
+        self.assertTrue(prepared["preflight"]["auto_routed"])
+
+        status, body = self.api.dispatch(
+            "POST",
+            f"/api/confirmations/{prepared['confirmation_id']}/confirm",
+            body_data={"token": prepared["token"]},
+        )
         self.assertEqual(status, 201, body)
         self.assertEqual(body["job"]["username"], "bob")
         self.assertTrue(body["job"]["auto_routed"])
 
         pushes = run.call_count
-        status, body = self.api.dispatch("POST", "/api/runs", body_data={"notebook": "empty.ipynb"})
-        self.assertEqual(status, 409)
-        self.assertEqual(body["preflight"][0]["code"], "no_code")
+
+        status, blocked = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "empty.ipynb",
+            "account_id": "auto",
+            "auto_download": False,
+        })
+        self.assertEqual(status, 422, blocked)
+        self.assertFalse(blocked["ok"])
+        no_code = next(
+            check for check in blocked["preflight"]["checks"]
+            if check["name"] == "runner_no_code"
+        )
+        self.assertEqual(no_code["status"], "fail")
         self.assertEqual(run.call_count, pushes)
 
-        status, body = self.api.dispatch("POST", "/api/runs",
-                                         body_data={"notebook": "empty.ipynb", "force": True})
-        self.assertEqual(status, 201, body)
+        status, forced = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "empty.ipynb",
+            "account_id": "auto",
+            "force": True,
+            "auto_download": False,
+        })
+        self.assertEqual(status, 422, forced)
+        self.assertIn("force", forced["error"].lower())
+        self.assertEqual(run.call_count, pushes)
 
 
 class TestNotifications(Phase1Base):

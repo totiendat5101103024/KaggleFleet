@@ -3,7 +3,7 @@
  */
 
 const AUTO_ACCOUNT = "__auto__";
-const ACTIVE_STATES = ["QUEUED", "RUNNING", "STAGING", "SUBMITTED"];
+const ACTIVE_STATES = ["QUEUED", "RUNNING", "STAGING", "SUBMITTED", "UNKNOWN"];
 
 const S = {
   tab: "accounts",
@@ -25,6 +25,8 @@ const S = {
   editId: null,
   manualAuth: "api_key",
   timers: {},
+  pendingConfirmation: null,
+  reconcileJobId: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -161,6 +163,14 @@ function closeModal(id) {
   const el = $(id);
   if (!el || el.dataset.busy === "1") return;
   el.classList.add("hidden");
+  if (id === "review-modal" && S.pendingConfirmation
+      && !S.pendingConfirmation.confirmAttempted) {
+    const pending = S.pendingConfirmation;
+    S.pendingConfirmation = null;
+    api(`/api/confirmations/${encodeURIComponent(pending.id)}/cancel`, {
+      method: "POST", body: {},
+    }).catch(() => {});
+  }
   if (id === "logs-modal") { S.logJobId = null; clearInterval(S.timers.logs); stopLogStream(); }
   if (id === "files-modal") S.filesJobId = null;
   if (id === "login-modal") resetLoginModal();
@@ -549,7 +559,18 @@ function updateAccountHint() {
 }
 
 function setLaunchMode(mode) {
+  const previousMode = S.launchMode;
   S.launchMode = mode;
+
+  // Save & Run All does not support automatic output downloads yet. Queue and
+  // Sweep retain their historical default when entered from Run now, while a
+  // user's choice is preserved when switching between Queue and Sweep.
+  if (mode === "run") {
+    $("f-download").checked = false;
+  } else if (previousMode === "run") {
+    $("f-download").checked = true;
+  }
+
   document.querySelectorAll("#launch-mode button").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
   document.querySelectorAll(".mode-queue").forEach((el) => el.classList.toggle("hidden", mode !== "queue"));
   document.querySelectorAll(".mode-sweep").forEach((el) => el.classList.toggle("hidden", mode !== "sweep"));
@@ -609,6 +630,196 @@ async function postWithPreflight(path, body) {
   }
 }
 
+function reviewValue(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  return esc(String(value));
+}
+
+function showReview(payload, requestBody) {
+  const report = payload.preflight || {};
+  const source = report.source || {};
+  const checks = Array.isArray(report.checks) ? report.checks : [];
+  const canConfirm = Boolean(
+    payload.ok && payload.requires_confirmation
+    && payload.confirmation_id && payload.token
+  );
+
+  S.pendingConfirmation = canConfirm ? {
+    id: payload.confirmation_id,
+    token: payload.token,
+    confirmAttempted: false,
+    jobId: null,
+  } : null;
+
+  const sourceHash = source.source_hash || source.sha256 || "";
+  const parameterNames = Object.keys(
+    Array.isArray(requestBody.params)
+      ? Object.fromEntries(requestBody.params.map((v) => [String(v).split("=")[0], true]))
+      : (requestBody.params || {})
+  );
+
+  $("review-summary").innerHTML = `
+    <div class="review-grid">
+      <div><span class="muted small">Notebook</span><strong>${reviewValue(report.notebook_id || requestBody.notebook)}</strong></div>
+      <div><span class="muted small">Kernel target</span><strong class="mono">${reviewValue(report.kernel_id)}</strong></div>
+      <div><span class="muted small">Accelerator</span><strong>${reviewValue(report.accelerator)}</strong></div>
+      <div><span class="muted small">Selected account</span><strong>${reviewValue(report.account_id)}</strong></div>
+      <div><span class="muted small">Source mode</span><strong>${reviewValue(report.source_mode)}</strong></div>
+      <div><span class="muted small">Runtime cap</span><strong>${requestBody.max_runtime_hours
+        ? `${esc(requestBody.max_runtime_hours)} hours`
+        : requestBody.max_runtime
+          ? `${esc(requestBody.max_runtime)} seconds`
+          : "Kaggle session limit"}</strong></div>
+      <div><span class="muted small">Dataset sources</span><strong>${(requestBody.dataset_sources || []).length}</strong></div>
+      <div><span class="muted small">Other sources</span><strong>${(requestBody.competition_sources || []).length
+        + (requestBody.kernel_sources || []).length
+        + (requestBody.model_sources || []).length}</strong></div>
+      <div><span class="muted small">Parameters</span><strong>${parameterNames.length
+        ? esc(parameterNames.join(", ")) : "None"}</strong></div>
+      <div><span class="muted small">Strip saved outputs</span><strong>${requestBody.strip_outputs ? "Yes" : "No"}</strong></div>
+      <div><span class="muted small">Internet</span><strong>${requestBody.enable_internet ? "Enabled" : "Disabled"}</strong></div>
+      <div><span class="muted small">Automatic output download</span><strong>Disabled</strong></div>
+    </div>
+    ${sourceHash ? `<div class="review-hash"><span class="muted small">Confirmed source SHA-256</span><code>${esc(sourceHash)}</code></div>` : ""}
+  `;
+
+  $("review-checks").innerHTML = checks.length
+    ? checks.map((check) => {
+      const status = String(check.status || "warn").toLowerCase();
+      const cls = status === "pass" ? "ok" : status === "fail" ? "bad" : "warn";
+      return `<div class="review-check">
+        <span class="badge ${cls}">${esc(status)}</span>
+        <span>${esc(check.name || "check")}: ${esc(check.message || "")}</span>
+      </div>`;
+    }).join("")
+    : `<p class="muted small">No individual preflight checks were returned.</p>`;
+
+  $("review-result").classList.toggle("hidden", canConfirm);
+  $("review-result").classList.toggle("warn", !canConfirm);
+  $("review-result").textContent = canConfirm
+    ? ""
+    : (payload.error || "Preflight did not approve this run. Resolve the blocking checks and try again.");
+
+  $("review-expiry").textContent = canConfirm
+    ? `Confirmation expires ${fmtTime(payload.expires_at)}. The token is single-use.`
+    : "No submission was created. No Kaggle run was started.";
+
+  $("btn-review-confirm").classList.toggle("hidden", !canConfirm);
+  $("btn-review-inspect").classList.add("hidden");
+  $("btn-review-confirm").disabled = false;
+  $("review-modal").dataset.busy = "0";
+  openModal("review-modal");
+}
+
+function showConfirmationUncertain(message, jobId) {
+  const pending = S.pendingConfirmation;
+  if (pending) {
+    pending.confirmAttempted = true;
+    pending.jobId = jobId || pending.jobId || null;
+  }
+
+  $("review-modal").dataset.busy = "0";
+  $("btn-review-confirm").disabled = true;
+  $("btn-review-confirm").classList.add("hidden");
+  $("btn-review-inspect").classList.remove("hidden");
+  $("review-result").classList.remove("hidden");
+  $("review-result").classList.add("warn");
+  $("review-result").textContent =
+    message || "The submission outcome is uncertain. Do not submit again until the run is checked.";
+  $("review-expiry").textContent =
+    "This confirmation will not be retried. Check its server-side state or inspect Kaggle before starting another run.";
+}
+
+async function confirmRun() {
+  const pending = S.pendingConfirmation;
+  if (!pending || pending.confirmAttempted) return;
+
+  // Mark before network I/O. A lost response must never enable a second submit.
+  pending.confirmAttempted = true;
+  $("review-modal").dataset.busy = "1";
+  $("btn-review-confirm").disabled = true;
+  $("btn-review-confirm").textContent = "Submitting…";
+
+  try {
+    const result = await api(
+      `/api/confirmations/${encodeURIComponent(pending.id)}/confirm`,
+      { method: "POST", body: { token: pending.token } }
+    );
+
+    const job = result.job || null;
+    const uncertain = Boolean(
+      result.uncertain || !job
+      || job.status === "UNKNOWN" || job.status_uncertain
+    );
+
+    if (uncertain) {
+      showConfirmationUncertain(
+        result.message || "Kaggle may have received the request. Do not retry this confirmation.",
+        result.job_id || (job && job.id)
+      );
+      toast("Submission outcome is uncertain. Do not submit again.", "error");
+      return;
+    }
+
+    const jobId = job.id;
+    S.pendingConfirmation = null;
+    $("review-modal").dataset.busy = "0";
+    closeModal("review-modal");
+
+    if (job.status === "ERROR") {
+      toast("Kaggle rejected the run: " + (job.error_message || "unknown error"), "error");
+    } else {
+      toast(`Submitted ${job.kernel_id || job.id}`, "success");
+    }
+
+    switchTab("jobs");
+    loadJobs();
+    loadAccounts();
+  } catch (error) {
+    // Even a connection error may occur after the server has invoked Kaggle.
+    showConfirmationUncertain(
+      `The confirmation request did not return a reliable response (${error.message}). ` +
+      "The server may already have submitted the run. Do not press Confirm again.",
+      null
+    );
+    toast("Could not verify submission outcome. Do not retry.", "error");
+  } finally {
+    $("btn-review-confirm").textContent = "Confirm Save & Run All";
+  }
+}
+
+async function inspectPendingConfirmation() {
+  const pending = S.pendingConfirmation;
+  if (!pending) return;
+
+  const button = $("btn-review-inspect");
+  button.disabled = true;
+  button.textContent = "Checking…";
+  try {
+    const data = await api(
+      `/api/confirmations/${encodeURIComponent(pending.id)}`
+    );
+    const record = data.confirmation || {};
+    pending.jobId = record.job_id || pending.jobId || null;
+
+    const state = record.status || "unknown";
+    const jobText = pending.jobId ? ` Job ID: ${pending.jobId}.` : "";
+    $("review-result").textContent =
+      `Server confirmation state: ${state}.${jobText} ` +
+      "This inspection does not submit or retry a run.";
+
+    if (pending.jobId) {
+      loadJobs();
+    }
+  } catch (error) {
+    $("review-result").textContent =
+      `Could not inspect the confirmation: ${error.message}. Do not retry the submission.`;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Check confirmation state";
+  }
+}
+
 async function submitLaunch(ev) {
   ev.preventDefault();
   if (!$("f-notebook").value) return toast("Choose a notebook first", "error");
@@ -625,20 +836,49 @@ async function submitLaunch(ev) {
   try {
     if (mode === "run") {
       const local = csv("f-localdata");
-      if (local.length && !confirm(`Upload ${local.join(", ")} as private dataset(s) of the run's Kaggle account?`)) return;
-      body.local_data = local;
-      btn.innerHTML = `<span class="spinner"></span>${local.length ? "Uploading data and pushing" : "Pushing to Kaggle"}${auto ? "" : " as @" + esc(acc.username)}…`;
-      const d = await postWithPreflight("/api/runs", body);
-      if (!d) return toast("Push cancelled; no Kaggle quota used", "info");
-      if (d.job.status === "ERROR") {
-        toast("Kaggle rejected the push: " + (d.job.error_message || "unknown error"), "error");
-      } else {
-        toast(`Pushed ${d.job.kernel_id}${d.job.auto_routed ? " (auto-picked @" + d.job.username + ")" : ""}`, "success");
-        (d.job.preflight_warnings || []).forEach((w) => toast(w, "info"));
-        if (d.next_chunk) toast(`Chunk 2 queued as ${d.next_chunk}`, "info");
-        switchTab("jobs");
+      const chains = parseInt($("f-chains").value, 10) || 1;
+
+      if (local.length) {
+        return toast(
+          "Local data upload is not supported in Save & Run All yet. No data was uploaded.",
+          "error"
+        );
       }
-      loadJobs();
+      if (chains !== 1) {
+        return toast(
+          "Run now supports one confirmed run. Use Queue for chained runs.",
+          "error"
+        );
+      }
+      if ($("f-download").checked) {
+        return toast(
+          "Automatic output download is not available in this flow. Disable it; output selection will be added separately.",
+          "error"
+        );
+      }
+
+      body.local_data = [];
+      body.auto_download = false;
+      btn.innerHTML = `<span class="spinner"></span>Running preflight…`;
+
+      let review;
+      try {
+        review = await api("/api/preflight", { method: "POST", body });
+      } catch (error) {
+        if (error.data && error.data.preflight) {
+          review = error.data;
+        } else {
+          throw error;
+        }
+      }
+
+      showReview(review, body);
+      if (review.ok) {
+        toast("Preflight passed. Review the details before confirming.", "success");
+      } else {
+        toast("Preflight found blocking checks. No run was submitted.", "error");
+      }
+      return;
     } else if (mode === "queue") {
       Object.assign(body, {
         depends_on: csv("f-after"),
@@ -953,10 +1193,17 @@ function renderJobs() {
           ${p.percent != null ? `<div class="meter"><span style="width:${Math.min(100, p.percent).toFixed(1)}%"></span></div>` : ""}
           <span class="small faint">${esc([progressLabel(p), ...Object.entries(p.metrics || {}).slice(0, 2).map(([k, v]) => `${k}=${fmtNum(v)}`)].filter(Boolean).join(" · "))}</span>
         </div>` : "";
+    const operatorPinned = j.remote_version_source === "operator_attestation";
+    const unresolved = j.status === "UNKNOWN" || Boolean(j.status_uncertain);
+    const canReconcile = Boolean(j.reservation_id) && (unresolved || (operatorPinned && live));
+    const versionLabel = j.remote_version_after
+      ? `<div class="small faint">${operatorPinned ? "Operator-verified" : "Kaggle"} version ${esc(j.remote_version_after)}</div>`
+      : "";
+    const latestOnlyBlocked = operatorPinned || unresolved;
     return `
       <tr>
-        <td>${statusBadge(j.status)}${prog}</td>
-        <td><div style="font-weight:600">${esc(j.title || j.kernel_slug)}</div><div class="kid mono small faint" title="${esc(j.kernel_id)}">${esc(j.kernel_id)}</div></td>
+        <td>${statusBadge(j.status)}${operatorPinned ? '<div class="small faint">manual version attestation</div>' : ""}${prog}</td>
+        <td><div style="font-weight:600">${esc(j.title || j.kernel_slug)}</div><div class="kid mono small faint" title="${esc(j.kernel_id)}">${esc(j.kernel_id)}</div>${versionLabel}</td>
         <td class="mono small">@${esc(j.username)}</td>
         <td class="small">${esc(j.accelerator === "None" ? "CPU" : j.accelerator.replace("NvidiaTesla", ""))}</td>
         <td class="num small">${esc(fmtTime(j.started_at || j.created_at))}</td>
@@ -964,18 +1211,79 @@ function renderJobs() {
         <td><div class="snippet" title="${esc(lastLine)}">${esc(lastLine)}</div></td>
         <td class="right">
           <span class="row-actions">
-            <button class="btn btn-sm" data-job="logs" data-id="${esc(j.id)}">${icon("terminal")}Logs</button>
-            <button class="btn btn-sm btn-ghost" data-job="status" data-id="${esc(j.id)}" title="Check status on Kaggle">${icon("refresh")}</button>
-            <button class="btn btn-sm btn-ghost" data-job="download" data-id="${esc(j.id)}" title="Download outputs" ${done ? "" : "disabled"}>${icon("download")}</button>
+            <button class="btn btn-sm" data-job="logs" data-id="${esc(j.id)}" ${latestOnlyBlocked ? 'disabled title="Exact-version logs are not supported by the current CLI"' : ""}>${icon("terminal")}Logs</button>
+            <button class="btn btn-sm btn-ghost" data-job="status" data-id="${esc(j.id)}" title="${latestOnlyBlocked ? "Exact-version status refresh is not supported by the current CLI" : "Check status on Kaggle"}" ${latestOnlyBlocked ? "disabled" : ""}>${icon("refresh")}</button>
+            <button class="btn btn-sm btn-ghost" data-job="download" data-id="${esc(j.id)}" title="Download outputs" ${done && !latestOnlyBlocked ? "" : "disabled"}>${icon("download")}</button>
             <button class="btn btn-sm btn-ghost" data-job="files" data-id="${esc(j.id)}" title="Browse downloaded outputs" ${j.output_dir ? "" : "disabled"}>${icon("folder")}</button>
-            ${["QUEUED", "RUNNING"].includes(j.status) ? `<button class="btn btn-sm btn-ghost btn-danger" data-job="stop" data-id="${esc(j.id)}" title="Stop this run (deletes the kernel on Kaggle)">${icon("stop")}</button>` : ""}
+            ${canReconcile ? `<button class="btn btn-sm btn-primary" data-job="reconcile" data-id="${esc(j.id)}">${operatorPinned ? "Update verified status" : "Reconcile"}</button>` : ""}
+            ${["QUEUED", "RUNNING"].includes(j.status) && !latestOnlyBlocked ? `<button class="btn btn-sm btn-ghost btn-danger" data-job="stop" data-id="${esc(j.id)}" title="Stop this run (deletes the kernel on Kaggle)">${icon("stop")}</button>` : ""}
           </span>
         </td>
       </tr>`;
   }).join("");
 }
 
+function openReconcile(jobId) {
+  const job = S.jobs.find((item) => item.id === jobId);
+  if (!job || !job.reservation_id) {
+    return toast("This job has no linked single-use confirmation; it cannot be reconciled here.", "error");
+  }
+
+  S.reconcileJobId = job.id;
+  $("reconcile-form").reset();
+  $("reconcile-version").value = job.remote_version_source === "operator_attestation"
+    ? (job.remote_version_after || "") : "";
+  $("reconcile-status").value = job.status === "UNKNOWN" ? "RUNNING" : job.status;
+  $("reconcile-note").value = "";
+  $("reconcile-ack").checked = false;
+
+  const parts = String(job.kernel_id || "").split("/");
+  const kernelUrl = parts.length === 2
+    ? `https://www.kaggle.com/code/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`
+    : "https://www.kaggle.com/code";
+  $("reconcile-target").innerHTML = `
+    <div><span class="muted small">Local job</span><strong>${esc(job.id)}</strong></div>
+    <div><span class="muted small">Exact kernel target</span><strong class="mono">${esc(job.kernel_id)}</strong></div>
+    <div><a href="${esc(kernelUrl)}" target="_blank" rel="noopener noreferrer">Open this Kaggle kernel</a></div>
+  `;
+  openModal("reconcile-modal");
+}
+
+async function submitReconciliation(ev) {
+  ev.preventDefault();
+  const job = S.jobs.find((item) => item.id === S.reconcileJobId);
+  if (!job || !job.reservation_id) {
+    return toast("The linked job or confirmation is no longer available.", "error");
+  }
+  const button = $("btn-reconcile-submit");
+  button.disabled = true;
+  try {
+    const result = await api(
+      `/api/confirmations/${encodeURIComponent(job.reservation_id)}/reconcile`,
+      {
+        method: "POST",
+        body: {
+          resolution: "submitted",
+          acknowledgement: "I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+          remote_version_id: $("reconcile-version").value.trim(),
+          observed_status: $("reconcile-status").value,
+          note: $("reconcile-note").value.trim(),
+        },
+      }
+    );
+    closeModal("reconcile-modal");
+    S.reconcileJobId = null;
+    toast(result.message || "Kaggle run reconciliation recorded.", "success");
+    loadJobs();
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function jobAction(action, id, btn) {
+  if (action === "reconcile") return openReconcile(id);
   if (action === "logs") return openLogs(id);
   if (action === "files") return openFiles(id);
   let stopJob = null;
@@ -1018,7 +1326,12 @@ async function jobAction(action, id, btn) {
 // Kaggle status is only fetched for jobs still in flight, and less often than
 // the local list, to stay well clear of API rate limits.
 async function refreshLiveStatuses() {
-  const live = S.jobs.filter((j) => ACTIVE_STATES.includes(j.status)).slice(0, 6);
+  const live = S.jobs.filter((j) =>
+    ACTIVE_STATES.includes(j.status)
+    && j.status !== "UNKNOWN"
+    && !j.status_uncertain
+    && j.remote_version_source !== "operator_attestation"
+  ).slice(0, 6);
   await Promise.all(live.map((j) => api(`/api/runs/${encodeURIComponent(j.id)}`).catch(() => null)));
   if (live.length) { loadJobs(); loadAccounts(); }
 }
@@ -1404,6 +1717,8 @@ document.addEventListener("click", (ev) => {
     case "digest-send": return digest(true, t);
     case "dataset-status": return datasetStatus();
     case "open-usage": return openUsage();
+    case "confirm-run": return confirmRun();
+    case "inspect-confirmation": return inspectPendingConfirmation();
   }
 });
 
@@ -1422,6 +1737,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("btn-log-refresh").addEventListener("click", () => (S.logSource ? startLogStream(S.logJobId) : refreshLogs()));
   $("manual-form").addEventListener("submit", submitManual);
   $("launch-form").addEventListener("submit", submitLaunch);
+  $("reconcile-form").addEventListener("submit", submitReconciliation);
   $("f-notebook").addEventListener("change", (e) => selectNotebook(e.target.value));
   $("f-account").addEventListener("change", updateAccountHint);
   $("f-accel").addEventListener("change", (e) =>

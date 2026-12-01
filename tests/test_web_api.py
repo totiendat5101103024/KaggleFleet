@@ -145,16 +145,34 @@ class TestWebApi(unittest.TestCase):
     @patch("subprocess.run")
     def test_launch_passes_runtime_cap_and_pushes_once(self, run):
         run.return_value = MagicMock(returncode=0, stdout="pushed", stderr="")
+
         with patch.object(self.runner, "run_job_async") as watcher:
-            status, body = self.api.dispatch("POST", "/api/runs", body_data={
-                "notebook": "demo.ipynb", "account_id": self.acc.id, "max_runtime_hours": "2.5"})
+            status, prepared = self.api.dispatch("POST", "/api/preflight", body_data={
+                "notebook": "demo.ipynb",
+                "account_id": self.acc.id,
+                "max_runtime_hours": "2.5",
+                "auto_download": False,
+            })
+            self.assertEqual(status, 200, prepared)
+            self.assertTrue(prepared["ok"], prepared)
+
+            status, body = self.api.dispatch(
+                "POST",
+                f"/api/confirmations/{prepared['confirmation_id']}/confirm",
+                body_data={"token": prepared["token"]},
+            )
+
         self.assertEqual(status, 201, body)
-        pushes = [c for c in run.call_args_list if c[0][0][1:3] == ["kernels", "push"]]
+        pushes = [
+            call for call in run.call_args_list
+            if call.args and isinstance(call.args[0], list)
+            and call.args[0][1:3] == ["kernels", "push"]
+        ]
         self.assertEqual(len(pushes), 1)
-        cmd = pushes[0][0][0]
+        cmd = pushes[0].args[0]
         self.assertEqual(cmd[cmd.index("-t") + 1], "9000")
-        watcher.assert_called_once()
-        self.assertFalse(watcher.call_args.kwargs.get("push", False))
+        watcher.assert_not_called()
+        self.assertFalse(body["job"]["auto_download"])
 
 
 if __name__ == "__main__":

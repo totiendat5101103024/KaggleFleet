@@ -203,37 +203,45 @@ class TestServerE2EVerification(unittest.TestCase):
             stderr="",
         )
 
-        # GET runs list (empty initially)
         status, body, _ = self._request("/api/runs")
         self.assertEqual(status, 200)
         self.assertIn("jobs", body)
         self.assertIsInstance(body["jobs"], list)
 
-        # POST push job (will queue, prepare staging, and invoke push)
+        # Preflight is read-only; submission requires a separate confirmation.
         push_payload = {
             "notebook": "00_data_prep.ipynb",
             "accelerator": "NvidiaTeslaT4",
             "enable_gpu": True,
             "enable_internet": True,
+            "auto_download": False,
         }
-        status, body, _ = self._request("/api/runs", method="POST", data=push_payload)
-        self.assertEqual(status, 201)
+        status, review, _ = self._request(
+            "/api/preflight", method="POST", data=push_payload
+        )
+        self.assertEqual(status, 200, review)
+        self.assertTrue(review["ok"], review)
+
+        status, body, _ = self._request(
+            f"/api/confirmations/{review['confirmation_id']}/confirm",
+            method="POST",
+            data={"token": review["token"]},
+        )
+        self.assertEqual(status, 201, body)
         self.assertIn("job", body)
+
         job_id = body["job"]["id"]
         self.assertEqual(body["job"]["kernel_slug"], "nb-00-data-prep")
         self.assertTrue(Path(body["job"]["staging_path"]).is_dir())
 
-        # Verify job is now listed in /api/runs
         status, body, _ = self._request("/api/runs")
         self.assertEqual(len(body["jobs"]), 1)
         self.assertEqual(body["jobs"][0]["id"], job_id)
 
-        # GET /api/runs/:id
         status, body, _ = self._request(f"/api/runs/{job_id}")
         self.assertEqual(status, 200)
         self.assertEqual(body["job"]["id"], job_id)
 
-        # GET /api/runs/:id/logs
         status, body, _ = self._request(f"/api/runs/{job_id}/logs")
         self.assertEqual(status, 200)
         self.assertEqual(body["job_id"], job_id)

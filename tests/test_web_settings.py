@@ -116,30 +116,47 @@ class TestAccountAndLaunchApi(WebBase):
             "notebook": "tune.ipynb", "params": ["not a param"]})
         self.assertEqual(code, 400)
 
-    def test_run_with_local_data_uploads_then_pushes(self):
+    def test_local_data_upload_is_rejected_by_confirmation_flow(self):
         data_dir = self.tmp / "localdata"
         data_dir.mkdir()
-        (data_dir / "a.csv").write_text("x\n1\n")
-        code, data = self.api.dispatch("POST", "/api/runs", body_data={
-            "notebook": "tune.ipynb", "account_id": "bob", "local_data": [str(data_dir)],
-            "auto_download": False})
-        self.assertEqual(code, 201, data)
-        self.assertEqual(data["job"]["dataset_sources"], ["bob/kfleet-localdata"])
-        self.assertEqual(data["datasets"][0]["ref"], "bob/kfleet-localdata")
-        self.assertIn("bob/kfleet-localdata", self.kaggle.datasets)
-        code, data = self.api.dispatch("POST", "/api/runs", body_data={
-            "notebook": "tune.ipynb", "account_id": "bob", "local_data": [str(self.tmp / "missing")]})
-        self.assertEqual(code, 404)
-        self.assertEqual(len(self.kaggle.pushes()), 1)
+        (data_dir / "a.csv").write_text("x\\n1\\n")
+
+        code, data = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "tune.ipynb",
+            "account_id": "bob",
+            "local_data": [str(data_dir)],
+            "auto_download": False,
+        })
+        self.assertEqual(code, 422, data)
+        self.assertIn("local_data", data["error"])
+        self.assertEqual(self.kaggle.datasets, {})
+        self.assertEqual(self.kaggle.pushes(), [])
+
+        code, missing = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "tune.ipynb",
+            "account_id": "bob",
+            "local_data": [str(self.tmp / "missing")],
+            "auto_download": False,
+        })
+        self.assertEqual(code, 422, missing)
+        self.assertIn("local_data", missing["error"])
+        self.assertEqual(self.kaggle.datasets, {})
+        self.assertEqual(self.kaggle.pushes(), [])
 
     def test_local_data_not_uploaded_when_preflight_blocks(self):
         data_dir = self.tmp / "d2"
         data_dir.mkdir()
         (data_dir / "a.txt").write_text("x")
-        code, data = self.api.dispatch("POST", "/api/runs", body_data={
-            "notebook": "empty.ipynb", "account_id": "bob", "local_data": [str(data_dir)]})
-        self.assertEqual(code, 409)
+
+        code, data = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "empty.ipynb",
+            "account_id": "bob",
+            "local_data": [str(data_dir)],
+        })
+        self.assertEqual(code, 422, data)
+        self.assertIn("local_data", data["error"])
         self.assertEqual(self.kaggle.datasets, {})
+        self.assertEqual(self.kaggle.pushes(), [])
 
 
 class TestDatasetAndReportApi(WebBase):

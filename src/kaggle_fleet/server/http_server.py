@@ -1,12 +1,12 @@
 """
 Zero-dependency ThreadingHTTPServer with static routing and graceful shutdown.
 
-Security model: the panel has no login, so the API must only be reachable by
-the panel itself. Every /api request is checked for:
-  * a Host header naming this server (blocks DNS-rebinding attacks), and
-  * an Origin header, if present, equal to that host (blocks other websites).
-State-changing requests with a body must also be `application/json`, which a
-cross-site HTML form cannot send. No CORS headers are emitted.
+Security model: the panel has no login, so keep it on loopback unless a trusted
+reverse proxy provides authentication. Every /api request is checked against an
+explicit Host allowlist (also when bound to a wildcard interface), and an Origin
+header, when present, must match that Host authority. JSON request bodies are
+size-limited; unsupported transfer encodings and form-style bodies are rejected.
+No CORS headers are emitted.
 """
 
 from __future__ import annotations
@@ -38,8 +38,9 @@ from ..worker import FleetWorker, WorkerBusyError, worker_status
 
 
 STATIC_DIR = Path(__file__).parent / "static"
+MAX_REQUEST_BODY_BYTES = 1024 * 1024
 _LOG_STREAM_PATH = re.compile(r"^/api/runs/([^/]+)/logs/stream$")
-_FINISHED = (JobStatus.COMPLETE, JobStatus.DOWNLOADED, JobStatus.ERROR, JobStatus.CANCELLED)
+_FINISHED = (JobStatus.COMPLETE, JobStatus.DOWNLOADED, JobStatus.ERROR, JobStatus.CANCELLED, JobStatus.UNKNOWN)
 
 
 class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
@@ -48,7 +49,6 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
     # Injected by KaggleFleetServer
     dispatcher: ApiDispatcher
     allowed_hosts: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
-    any_host: bool = False          # True when bound to 0.0.0.0 / :: on purpose
     # Live log streams (SSE). Each open stream fetches logs from Kaggle every
     # `log_stream_interval` seconds, so both the rate and the count are capped.
     log_stream_interval: float = 15.0
@@ -71,28 +71,144 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
 
     @staticmethod
-    def _hostname(netloc: str) -> str:
-        """'host:port' / '[::1]:port' -> 'host' / '::1' (lower-cased)."""
-        return (urlparse(f"//{netloc}").hostname or "").lower()
+    def _authority(netloc: str) -> tuple[str, int | None] | None:
+        """Parse a Host/Origin authority without accepting userinfo or URL paths."""
+        raw = (netloc or "").strip()
+        if not raw or any(char.isspace() for char in raw):
+            return None
+        # A bare IPv6 literal is accepted for configured host names. HTTP Host
+        # headers normally bracket IPv6 when a port is present.
+        if raw.count(":") > 1 and not raw.startswith("["):
+            raw = f"[{raw}]"
+        try:
+            parsed = urlparse(f"//{raw}")
+            hostname = parsed.hostname
+            port = parsed.port  # Also validates the port syntax and range.
+        except ValueError:
+            return None
+        if (
+            not hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+        return hostname.rstrip(".").lower(), port
+
+    @classmethod
+    def _hostname(cls, netloc: str) -> str:
+        """Return a normalized hostname from 'host:port' or '[::1]:port'."""
+        authority = cls._authority(netloc)
+        return authority[0] if authority else ""
+
+    def _origin_matches_host(self, origin: str, host_header: str) -> bool:
+        """Compare Origin and Host authorities, including their effective ports."""
+        try:
+            parsed_origin = urlparse(origin)
+            if (
+                parsed_origin.scheme.lower() not in {"http", "https"}
+                or not parsed_origin.netloc
+                or parsed_origin.username is not None
+                or parsed_origin.password is not None
+                or parsed_origin.path
+                or parsed_origin.query
+                or parsed_origin.fragment
+            ):
+                return False
+            host_authority = self._authority(host_header)
+            origin_authority = self._authority(parsed_origin.netloc)
+            if not host_authority or not origin_authority:
+                return False
+            default_port = 443 if parsed_origin.scheme.lower() == "https" else 80
+            host_port = (
+                host_authority[1]
+                if host_authority[1] is not None else default_port
+            )
+            origin_port = (
+                origin_authority[1]
+                if origin_authority[1] is not None else default_port
+            )
+            return (
+                host_authority[0] == origin_authority[0]
+                and host_port == origin_port
+            )
+        except (TypeError, ValueError):
+            return False
+
+    def _validated_content_length(self) -> int | None:
+        """Validate framing and cap request bodies before reading from the socket."""
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            self._send_json(501, {"error": "Transfer-Encoding is not supported"})
+            return None
+
+        values = self.headers.get_all("Content-Length", [])
+        if len(values) > 1:
+            self.close_connection = True
+            self._send_json(400, {"error": "Multiple Content-Length headers are not allowed"})
+            return None
+        if not values:
+            return 0
+
+        raw_length = values[0].strip()
+        if not raw_length or not raw_length.isascii() or not raw_length.isdecimal():
+            self.close_connection = True
+            self._send_json(400, {"error": "Invalid Content-Length"})
+            return None
+        # Avoid converting arbitrarily long decimal strings to integers.
+        if len(raw_length) > 20:
+            self.close_connection = True
+            self._send_json(413, {"error": "Request body exceeds the 1 MiB limit"})
+            return None
+        content_length = int(raw_length)
+        if content_length > MAX_REQUEST_BODY_BYTES:
+            self.close_connection = True
+            self._send_json(413, {"error": "Request body exceeds the 1 MiB limit"})
+            return None
+        return content_length
 
     def _api_request_allowed(self, method: str) -> bool:
         """Reject cross-site and DNS-rebinding requests. Sends the error itself."""
         host_header = self.headers.get("Host", "")
-        if not self.any_host and self._hostname(host_header) not in self.allowed_hosts:
+        hostname = self._hostname(host_header)
+        # This allowlist is always enforced. Wildcard binding changes which
+        # interfaces accept TCP connections; it must never disable Host checks.
+        if not hostname or hostname not in self.allowed_hosts:
+            self.close_connection = True
             self._send_json(403, {"error": "Forbidden: unexpected Host header"})
             return False
+
         origin = self.headers.get("Origin")
-        if origin and origin != "null" and urlparse(origin).netloc.lower() != host_header.lower():
-            self._send_json(403, {"error": "Forbidden: cross-origin request"})
-            return False
         if origin == "null":
+            self.close_connection = True
             self._send_json(403, {"error": "Forbidden: opaque origin"})
             return False
-        if method in ("POST", "DELETE") and int(self.headers.get("Content-Length") or 0) > 0:
-            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if ctype != "application/json":
+        if origin and not self._origin_matches_host(origin, host_header):
+            self.close_connection = True
+            self._send_json(403, {"error": "Forbidden: cross-origin request"})
+            return False
+
+        if method in ("POST", "DELETE"):
+            content_length = self._validated_content_length()
+            if content_length is None:
+                return False
+            if method == "DELETE" and content_length:
+                self.close_connection = True
+                self._send_json(400, {"error": "DELETE request bodies are not supported"})
+                return False
+            content_type = (
+                (self.headers.get("Content-Type") or "")
+                .split(";", 1)[0]
+                .strip()
+                .lower()
+            )
+            if (content_length or self.headers.get("Content-Type")) and content_type != "application/json":
+                self.close_connection = True
                 self._send_json(415, {"error": "Content-Type must be application/json"})
                 return False
+            self.request_body_length = content_length
         return True
 
     def do_OPTIONS(self) -> None:
@@ -130,11 +246,16 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
         if not self._api_request_allowed("POST"):
             return
 
-        content_length = int(self.headers.get("Content-Length") or 0)
+        content_length = self.request_body_length
         body_data: Any = {}
         if content_length > 0:
+            raw_body = self.rfile.read(content_length)
+            if len(raw_body) != content_length:
+                self.close_connection = True
+                self._send_json(400, {"error": "Request body ended before Content-Length bytes were received"})
+                return
             try:
-                body_data = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                body_data = json.loads(raw_body.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 self._send_json(400, {"error": "Request body is not valid JSON"})
                 return
@@ -215,7 +336,8 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
                 self._sse("status", {"status": job.status})
                 self._sse("progress", parse_progress(text) or {})
                 if job.status in _FINISHED:
-                    self._sse("end", {"reason": "finished", "status": job.status})
+                    reason = "outcome_unknown" if job.status == JobStatus.UNKNOWN else "finished"
+                    self._sse("end", {"reason": reason, "status": job.status})
                     return
                 if time.monotonic() >= deadline:
                     self._sse("end", {"reason": "timeout", "status": job.status})
@@ -367,10 +489,22 @@ class KaggleFleetServer:
             pass
 
         Handler.dispatcher = self.dispatcher
-        hosts = {"localhost", "127.0.0.1", "::1", host.lower()}
-        hosts.update(h.strip().lower() for h in (allowed_hosts or []) if h.strip())
+        hosts = {"localhost", "127.0.0.1", "::1"}
+        # A wildcard bind deliberately does not add 0.0.0.0 / :: as accepted
+        # Host names. Remote interface names/IPs must be opted in explicitly.
+        if host not in ("0.0.0.0", "::", ""):
+            bound_hostname = Handler._hostname(host)
+            if not bound_hostname:
+                raise ValueError(f"Invalid server bind host: {host!r}")
+            hosts.add(bound_hostname)
+        for allowed_host in allowed_hosts or []:
+            authority = Handler._authority(allowed_host)
+            if not authority or authority[1] is not None:
+                raise ValueError(
+                    f"Allowed hosts must be hostnames or IP addresses without ports: {allowed_host!r}"
+                )
+            hosts.add(authority[0])
         Handler.allowed_hosts = frozenset(hosts)
-        Handler.any_host = host in ("0.0.0.0", "::", "")
         Handler.log_streams = threading.BoundedSemaphore(4)
 
         self.httpd = _QuietThreadingHTTPServer((self.host, self.port), Handler)

@@ -4,8 +4,10 @@ Headless Kaggle kernel runner, status monitor, and output downloader.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -15,10 +17,18 @@ from typing import Any
 from . import config
 from .account_manager import AccountManager
 from .models import Account, JobRecord, JobStatus, RunOptions, utc_now_iso
-from .notebook_manager import NotebookManager
+from .notebook_manager import NotebookManager, inject_parameters
 from .storage import StorageEngine
+from .source_manager import sha256_file
 
 _FINISHED = (JobStatus.COMPLETE, JobStatus.DOWNLOADED, JobStatus.ERROR, JobStatus.CANCELLED)
+_ACTIVE = (
+    JobStatus.SUBMITTED, JobStatus.STAGING, JobStatus.QUEUED,
+    JobStatus.RUNNING, JobStatus.UNKNOWN,
+)
+_PUSH_VERSION = re.compile(
+    r"\bKernel version\s+(\d+)\s+successfully pushed\b", re.IGNORECASE
+)
 # Runs `stop_job` may end: the ones live on Kaggle.
 STOPPABLE = (JobStatus.QUEUED, JobStatus.RUNNING)
 _LOG_TIME = re.compile(r'"time"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
@@ -305,13 +315,31 @@ class KaggleRunner:
             pass  # notifications must never break the main workflow
 
     def list_jobs(self, account_id: str | None = None, limit: int = 50) -> list[JobRecord]:
-        """List past and current jobs, newest first."""
+        """List past and current jobs for display, newest first.
+
+        This retains the legacy corruption fallback for history views. Use
+        ``list_jobs_strict`` when the result controls whether a run may start.
+        """
         with self._lock:
             doc = self.storage.load_jobs()
             jobs = [JobRecord.from_dict(j) for j in doc.get("jobs", [])]
             if account_id:
                 jobs = [j for j in jobs if j.account_id == account_id]
             jobs.sort(key=lambda j: j.created_at or "", reverse=True)
+            return jobs[:limit]
+
+    def list_jobs_strict(
+        self,
+        account_id: str | None = None,
+        limit: int = 50,
+    ) -> list[JobRecord]:
+        """List jobs for safety decisions; damaged state raises an error."""
+        with self._lock:
+            doc = self.storage.load_jobs_strict()
+            jobs = [JobRecord.from_dict(j) for j in doc["jobs"]]
+            if account_id:
+                jobs = [job for job in jobs if job.account_id == account_id]
+            jobs.sort(key=lambda job: job.created_at or "", reverse=True)
             return jobs[:limit]
 
     def gpu_usage_by_account(self, now: Any = None) -> dict[str, dict[str, Any]]:
@@ -341,7 +369,7 @@ class KaggleRunner:
             except ValueError:
                 return None
 
-        for job in self.list_jobs(limit=10_000):
+        for job in self.list_jobs_strict(limit=10_000):
             u = usage.setdefault(job.account_id, empty_usage())
             if job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
                 u["active_jobs"] += 1
@@ -383,7 +411,7 @@ class KaggleRunner:
         """
         since, _ = config.quota_window()
         updated = 0
-        jobs = self.list_jobs(limit=10_000)          # newest first
+        jobs = self.list_jobs_strict(limit=10_000)  # newest first
         latest = {}
         for job in jobs:
             latest.setdefault(job.kernel_id, job.id)
@@ -429,7 +457,7 @@ class KaggleRunner:
         newest job.
         """
         with self._lock:
-            jobs = self.storage.load_jobs().get("jobs", [])
+            jobs = self.storage.load_jobs_strict()["jobs"]
             for j in jobs:
                 if j.get("id") == job_id:
                     return JobRecord.from_dict(j)
@@ -442,7 +470,7 @@ class KaggleRunner:
         """True when a newer job pushed the same kernel (so Kaggle reports that one)."""
         if not job.kernel_id or not job.started_at:
             return False
-        for j in self.storage.load_jobs().get("jobs", []):
+        for j in self.storage.load_jobs_strict()["jobs"]:
             if (j.get("kernel_id") == job.kernel_id and j.get("id") != job.id and j.get("started_at")
                     and (j.get("created_at") or "") > (job.created_at or "")):
                 return True
@@ -451,8 +479,8 @@ class KaggleRunner:
     def save_job(self, job: JobRecord) -> None:
         """Persist updated job record to storage."""
         with self._lock, self.storage.transaction():
-            doc = self.storage.load_jobs()
-            jobs_list = doc.get("jobs", [])
+            doc = self.storage.load_jobs_strict()
+            jobs_list = doc["jobs"]
             updated = False
             for idx, item in enumerate(jobs_list):
                 if item.get("id") == job.id:
@@ -470,21 +498,121 @@ class KaggleRunner:
             doc["jobs"] = jobs_list
             self.storage.save_jobs(doc)
 
-    def submit_job(self, options: RunOptions, queue_item_id: str | None = None,
-                   chain_index: int | None = None) -> JobRecord:
-        """
-        Resolve the account, run preflight checks, prepare the staging
-        directory and register a new queued job.
+    def _save_new_job_if_target_available(
+        self,
+        job: JobRecord,
+        *,
+        reservation_id: str | None = None,
+    ) -> None:
+        """Atomically check target conflicts and persist a new job."""
+        with self._lock, self.storage.transaction():
+            jobs_doc = self.storage.load_jobs_strict()
+            jobs = jobs_doc["jobs"]
 
-        Raises `PreflightError` when a check fails and `options.force` is off.
+            for raw in jobs:
+                existing = JobRecord.from_dict(raw)
+                same_target = bool(
+                    (job.kernel_id and job.kernel_id == existing.kernel_id)
+                    or (
+                        job.notebook_id
+                        and job.notebook_id == existing.notebook_id
+                    )
+                )
+
+                # Preserve 0.4.0's legacy same-kernel rerun behavior.
+                # Strict target fencing applies whenever either record belongs
+                # to the Experiment Controller or carries source provenance.
+                strict_target = bool(
+                    job.notebook_id
+                    or job.source_hash
+                    or job.reservation_id
+                    or existing.notebook_id
+                    or existing.source_hash
+                    or existing.reservation_id
+                )
+                active = existing.status in _ACTIVE or (
+                    existing.status_uncertain
+                    and existing.status not in _FINISHED
+                )
+                if strict_target and same_target and active:
+                    raise ValueError(
+                        f"Job '{existing.id}' is {existing.status}"
+                        f"{' (uncertain)' if existing.status_uncertain else ''} "
+                        "for this notebook/kernel; inspect Kaggle before "
+                        "starting another run."
+                    )
+
+            # Strict loading is intentional: corrupt confirmation state must
+            # never be interpreted as an empty reservation list.
+            pending = self.storage.load_pending_runs().get("confirmations", [])
+            for confirmation in pending:
+                if confirmation.get("status") != "submitting":
+                    continue
+                if (
+                    reservation_id
+                    and confirmation.get("confirmation_id") == reservation_id
+                ):
+                    continue
+
+                same_target = bool(
+                    (job.kernel_id and job.kernel_id == confirmation.get("kernel_id"))
+                    or (
+                        job.notebook_id
+                        and job.notebook_id == confirmation.get("notebook_id")
+                    )
+                )
+                if same_target:
+                    raise ValueError(
+                        f"Confirmation '{confirmation.get('confirmation_id')}' "
+                        "is already submitting for this notebook/kernel; "
+                        "wait for it to resolve."
+                    )
+
+            jobs.append(job.to_dict())
+            jobs_doc["jobs"] = jobs
+            self.storage.save_jobs(jobs_doc)
+
+    def submit_job(
+        self,
+        options: RunOptions,
+        queue_item_id: str | None = None,
+        chain_index: int | None = None,
+        *,
+        expected_source_hash: str | None = None,
+        notebook_id: str | None = None,
+        reservation_id: str | None = None,
+    ) -> JobRecord:
+        """
+        Resolve the account, run preflight, prepare staging and atomically
+        register the job after checking for active target conflicts.
+
+        Raises PreflightError when a check fails and options.force is off.
         """
         account, auto_routed = self.resolve_account(options.account_id, options)
 
-        # Inspect notebook to obtain slug and title
+        # Controller-created runs must stage from the exact confirmed snapshot.
+        # Validate it before inspection and before any job is registered.
+        if expected_source_hash is not None:
+            if (
+                not isinstance(expected_source_hash, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", expected_source_hash)
+            ):
+                raise ValueError("Invalid expected source hash.")
+
+            source_candidate = Path(options.notebook).expanduser()
+            if source_candidate.is_symlink() or not source_candidate.is_file():
+                raise ValueError("Confirmed source snapshot is missing or invalid.")
+
+            if sha256_file(source_candidate) != expected_source_hash:
+                raise ValueError(
+                    "Source snapshot hash does not match the confirmed preflight."
+                )
+
         nb_info, nb_data = self.notebook_manager.inspect_notebook(options.notebook)
         checks = self.preflight_check(options, account, nb_data)
         if any(c["level"] == "error" for c in checks):
             raise PreflightError(checks)
+
         slug = validate_slug(options.slug) or nb_info.slug
         title = options.title or nb_info.title
         kernel_id = f"{account.username}/{slug}"
@@ -492,7 +620,6 @@ class KaggleRunner:
         job_ts = time.strftime("%Y%m%d_%H%M%S")
         job_id = f"job_{job_ts}_{slug[:12]}_{uuid.uuid4().hex[:4]}"
 
-        # Prepare staging
         staging_path = self.notebook_manager.prepare_staging(
             job_id=job_id,
             notebook_path=nb_info.path,
@@ -500,37 +627,117 @@ class KaggleRunner:
             account=account,
         )
 
-        accelerator = config.normalize_accelerator(options.accelerator)
+        try:
+            staged_hash = None
+            staged_metadata_hash = None
+            expected_staged_hash = expected_source_hash
 
-        job = JobRecord(
-            id=job_id,
-            account_id=account.id,
-            username=account.username,
-            kernel_slug=slug,
-            kernel_id=kernel_id,
-            title=title,
-            notebook_path=nb_info.path,
-            staging_path=str(staging_path),
-            accelerator=accelerator,
-            enable_gpu=options.enable_gpu,
-            enable_internet=options.enable_internet,
-            dataset_sources=options.dataset_sources,
-            competition_sources=options.competition_sources,
-            kernel_sources=options.kernel_sources,
-            model_sources=options.model_sources,
-            status=JobStatus.QUEUED,
-            created_at=utc_now_iso(),
-            auto_routed=auto_routed,
-            preflight_warnings=[c["message"] for c in checks],
-            auto_download=options.auto_download,
-            download_dir=str(self.outputs_dir / slug),
-            queue_item_id=queue_item_id,
-            params=dict(options.params or {}),
-            chain_index=chain_index,
-        )
+            if expected_source_hash is not None:
+                if staging_path.is_symlink() or not staging_path.is_dir():
+                    raise ValueError("Invalid staging directory.")
 
-        self.save_job(job)
-        return job
+                staged_notebook = staging_path / Path(nb_info.path).name
+                if staged_notebook.is_symlink() or not staged_notebook.is_file():
+                    raise ValueError("Staged notebook is missing or invalid.")
+
+                # Reproduce the intended transformations independently from
+                # the file written by prepare_staging(). This allows approved
+                # strip_outputs/params changes without accepting arbitrary
+                # staging mutations.
+                if options.strip_outputs or options.params:
+                    expected_data = nb_data
+                    if options.strip_outputs:
+                        expected_data = self.notebook_manager.strip_cell_outputs(
+                            expected_data
+                        )
+                    if options.params:
+                        expected_data = inject_parameters(
+                            expected_data,
+                            options.params,
+                        )
+
+                    expected_bytes = json.dumps(
+                        expected_data,
+                        indent=1,
+                    ).encode("utf-8")
+                    expected_staged_hash = hashlib.sha256(
+                        expected_bytes
+                    ).hexdigest()
+
+                staged_hash = sha256_file(staged_notebook)
+                if staged_hash != expected_staged_hash:
+                    raise ValueError(
+                        "Staged notebook hash does not match the expected "
+                        "source snapshot and approved transformations."
+                    )
+
+                metadata_path = staging_path / "kernel-metadata.json"
+                if metadata_path.is_symlink() or not metadata_path.is_file():
+                    raise ValueError("Staged kernel metadata is missing or invalid.")
+                try:
+                    staged_metadata = json.loads(
+                        metadata_path.read_text(encoding="utf-8")
+                    )
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise ValueError("Staged kernel metadata is not valid JSON.") from exc
+
+                expected_metadata = self.notebook_manager.generate_kernel_metadata(
+                    options, account, staged_notebook
+                )
+                if staged_metadata != expected_metadata:
+                    raise ValueError(
+                        "Staged kernel metadata does not match the approved run configuration."
+                    )
+                staged_metadata_hash = sha256_file(metadata_path)
+
+            accelerator = config.normalize_accelerator(options.accelerator)
+
+            job = JobRecord(
+                id=job_id,
+                account_id=account.id,
+                username=account.username,
+                kernel_slug=slug,
+                kernel_id=kernel_id,
+                title=title,
+                notebook_path=nb_info.path,
+                staging_path=str(staging_path),
+                accelerator=accelerator,
+                enable_gpu=options.enable_gpu,
+                enable_internet=options.enable_internet,
+                dataset_sources=options.dataset_sources,
+                competition_sources=options.competition_sources,
+                kernel_sources=options.kernel_sources,
+                model_sources=options.model_sources,
+                status=JobStatus.QUEUED,
+                created_at=utc_now_iso(),
+                auto_routed=auto_routed,
+                preflight_warnings=[c["message"] for c in checks],
+                auto_download=options.auto_download,
+                download_dir=str(self.outputs_dir / slug),
+                queue_item_id=queue_item_id,
+                params=dict(options.params or {}),
+                strip_outputs=options.strip_outputs,
+                chain_index=chain_index,
+                notebook_id=notebook_id,
+                source_hash=expected_source_hash,
+                staged_notebook_hash=staged_hash,
+                staged_metadata_hash=staged_metadata_hash,
+                local_snapshot_path=(
+                    str(Path(options.notebook).expanduser().resolve())
+                    if expected_source_hash is not None else None
+                ),
+                reservation_id=reservation_id,
+            )
+
+            self._save_new_job_if_target_available(
+                job,
+                reservation_id=reservation_id,
+            )
+            return job
+
+        except Exception:
+            shutil.rmtree(staging_path, ignore_errors=True)
+            raise
 
     def push_job(
         self,
@@ -540,66 +747,323 @@ class KaggleRunner:
         notify_rejection: bool = True,
     ) -> JobRecord:
         """
-        Push prepared staging directory to Kaggle via `kaggle kernels push`.
+        Push one prepared job with durable submission intent.
 
-        `timeout` is passed as `kernels push -t`, which is the kernel's maximum
-        RUN TIME on Kaggle, not a network timeout. It is omitted unless given,
-        so runs get Kaggle's full session limit (12h). The queue passes
-        `notify_rejection=False` because it retries or reports rejections itself.
+        The target lock serializes pushes for the same Kaggle account/kernel.
+        A persisted invocation marker makes retries fail closed after crashes.
         """
         job = self.get_job(job_id)
         if not job:
             raise ValueError(f"Job '{job_id}' not found")
 
+        # Controller source and metadata integrity is verified after the
+        # process-wide target lock is acquired, immediately before the
+        # durable push marker is written.
         account = self.account_manager.get_account(job.account_id)
         if not account:
             raise ValueError(f"Account '{job.account_id}' for job not found")
 
-        target_acc = accelerator or job.accelerator
-        target_acc = config.normalize_accelerator(target_acc)
-
+        target_acc = config.normalize_accelerator(accelerator or job.accelerator)
         cmd = ["kernels", "push", "-p", str(job.staging_path)]
         if target_acc and target_acc != "None":
             cmd.extend(["--accelerator", target_acc])
         if timeout:
             cmd.extend(["-t", str(int(timeout))])
 
-        try:
-            proc = self.account_manager.run_kaggle(account, cmd, timeout=300)
+        with self.storage.target_lock(job.account_id, job.kernel_id):
+            # Re-read after acquiring the process-wide target lock.
+            with self._lock, self.storage.transaction():
+                doc = self.storage.load_jobs_strict()
+                jobs = doc["jobs"]
+                index = next(
+                    (i for i, item in enumerate(jobs) if item.get("id") == job_id),
+                    None,
+                )
+                if index is None:
+                    raise ValueError(f"Job '{job_id}' not found")
 
-            stdout = (proc.stdout or "").strip()
-            stderr = (proc.stderr or "").strip()
-            # The Kaggle CLI exits 0 on rejected pushes and reports them on
-            # stdout ("Kernel push error: Maximum batch GPU session count of 2
-            # reached."). Trusting the exit code records them as running.
-            rejected = "push error" in stdout.lower()
+                job = JobRecord.from_dict(jobs[index])
 
-            if proc.returncode == 0 and not rejected:
-                job.status = JobStatus.RUNNING
-                job.started_at = utc_now_iso()
-                job.exit_code = 0
+                # A previously invoked push must never be repeated for this
+                # same JobRecord. A stale invocation is conservatively UNKNOWN.
+                if job.push_invoked_at and job.submission_phase != "rejected":
+                    if job.submission_phase == "push_invoked":
+                        job.status = JobStatus.UNKNOWN
+                        job.status_uncertain = True
+                        job.submission_phase = "outcome_unknown"
+                        job.error_message = (
+                            "A previous process stopped after recording push "
+                            "invocation. Inspect Kaggle before retrying."
+                        )
+                        job.last_log_snippet = job.error_message
+                        jobs[index] = job.to_dict()
+                        doc["jobs"] = jobs
+                        self.storage.save_jobs(doc)
+                    return job
+
+                # Verify the latest persisted controller provenance while the
+                # target lock is held. This closes the pre-lock mutation window.
+                if (
+                    job.source_hash is not None
+                    or job.local_snapshot_path is not None
+                ):
+                    try:
+                        self._verify_controller_source_integrity(job)
+                    except (OSError, ValueError, TypeError) as exc:
+                        job.status = JobStatus.ERROR
+                        job.status_uncertain = False
+                        job.error_message = (
+                            f"Source integrity verification failed: {exc}"
+                        )
+                        job.last_log_snippet = job.error_message
+                        jobs[index] = job.to_dict()
+                        doc["jobs"] = jobs
+                        self.storage.save_jobs(doc)
+                        return job
+
+                # Legacy jobs already acknowledged before durable markers were
+                # introduced must not be pushed again under the same job ID.
+                if job.started_at:
+                    return job
+
+                # An unresolved push for this target fences every other job.
+                for raw in jobs:
+                    if raw.get("id") == job.id:
+                        continue
+                    existing = JobRecord.from_dict(raw)
+                    if (
+                        existing.account_id != job.account_id
+                        or existing.kernel_id.casefold() != job.kernel_id.casefold()
+                    ):
+                        continue
+
+                    unresolved = (
+                        existing.status == JobStatus.UNKNOWN
+                        or (
+                            existing.status_uncertain
+                            and existing.status not in _FINISHED
+                        )
+                        or (
+                            existing.push_invoked_at is not None
+                            and existing.submission_phase not in (
+                                "acknowledged",
+                                "rejected",
+                            )
+                        )
+                    )
+                    if unresolved:
+                        job.status = JobStatus.ERROR
+                        job.status_uncertain = False
+                        job.submission_phase = "blocked_by_uncertain_target"
+                        job.error_message = (
+                            f"Job '{existing.id}' has an uncertain push outcome "
+                            "for this account/kernel. Inspect Kaggle before "
+                            "starting another run."
+                        )
+                        job.last_log_snippet = job.error_message
+                        jobs[index] = job.to_dict()
+                        doc["jobs"] = jobs
+                        self.storage.save_jobs(doc)
+                        return job
+
+                # Durable write-ahead marker: if the process dies from this
+                # point onward, recovery must assume Kaggle may have received
+                # the request.
+                job.remote_version_before = job.remote_version_after
+                job.remote_version_after = None
+                job.remote_version_source = None
+                job.output_version_selected = None
+                job.status_uncertain = False
+                job.submission_phase = "push_invoked"
+                job.push_invoked_at = utc_now_iso()
+                job.exit_code = None
                 job.error_message = None
-                job.last_log_snippet = stdout
-            else:
-                job.status = JobStatus.ERROR
-                job.exit_code = proc.returncode
-                job.error_message = stderr or stdout
-                job.last_log_snippet = stderr or stdout
-                if notify_rejection:
-                    self._notify("ERROR", job, f"Kaggle rejected the push: {job.error_message}")
+                jobs[index] = job.to_dict()
+                doc["jobs"] = jobs
+                self.storage.save_jobs(doc)
 
-        except Exception as e:
-            job.status = JobStatus.ERROR
-            job.error_message = f"Failed to execute push: {str(e)}"
+            try:
+                proc = self.account_manager.run_kaggle(
+                    account, cmd, timeout=300,
+                )
 
-        self.save_job(job)
-        return job
+                stdout = (proc.stdout or "").strip()
+                stderr = (proc.stderr or "").strip()
+                output = "\n".join(
+                    part for part in (stdout, stderr) if part
+                ).strip()
+
+                # Kaggle can report an explicit rejection while returning 0.
+                rejected = "kernel push error" in output.lower()
+
+                if proc.returncode == 0 and not rejected:
+                    job.status = JobStatus.RUNNING
+                    job.started_at = utc_now_iso()
+                    job.exit_code = 0
+                    job.error_message = None
+                    job.status_uncertain = False
+                    job.submission_phase = "acknowledged"
+
+                    version_match = _PUSH_VERSION.search(output)
+                    if version_match:
+                        job.remote_version_after = version_match.group(1)
+                        job.remote_version_source = "push_ack"
+
+                    job.last_log_snippet = output
+
+                elif rejected:
+                    job.status = JobStatus.ERROR
+                    job.exit_code = proc.returncode
+                    job.error_message = (
+                        output or "Kaggle explicitly rejected the kernel push."
+                    )
+                    job.status_uncertain = False
+                    job.submission_phase = "rejected"
+                    job.last_log_snippet = job.error_message
+
+                    if notify_rejection:
+                        self._notify(
+                            "ERROR",
+                            job,
+                            f"Kaggle rejected the push: {job.error_message}",
+                        )
+
+                else:
+                    # A non-zero exit without an explicit rejection does not
+                    # prove that Kaggle failed to accept the request.
+                    job.status = JobStatus.UNKNOWN
+                    job.exit_code = proc.returncode
+                    job.status_uncertain = True
+                    job.submission_phase = "outcome_unknown"
+                    job.error_message = (
+                        "Push outcome is unknown (uncertain): Kaggle may have received "
+                        "the request. Inspect Kaggle before retrying."
+                    )
+                    job.last_log_snippet = output or job.error_message
+
+            except Exception as exc:
+                # Timeout, process interruption, and transport errors after
+                # invocation begins are ambiguous, never safe-to-retry errors.
+                job.status = JobStatus.UNKNOWN
+                job.status_uncertain = True
+                job.submission_phase = "outcome_unknown"
+                job.error_message = (
+                    "Push outcome is unknown (uncertain): the local client did not "
+                    "receive a reliable result. Inspect Kaggle before retrying. "
+                    f"Details: {exc}"
+                )
+                job.last_log_snippet = job.error_message
+
+            self.save_job(job)
+            return job
+
+    def _verify_controller_source_integrity(
+        self,
+        job: JobRecord,
+    ) -> None:
+        """Verify the confirmed snapshot and the exact staged Kaggle notebook."""
+
+        if not job.source_hash or not job.local_snapshot_path:
+            raise ValueError("Incomplete source provenance.")
+
+        snapshot_path = Path(job.local_snapshot_path).expanduser()
+
+        if snapshot_path.is_symlink() or not snapshot_path.is_file():
+            raise ValueError("Source snapshot is missing or invalid.")
+
+        snapshot_hash = sha256_file(snapshot_path)
+        if snapshot_hash != job.source_hash:
+            raise ValueError("Source snapshot hash has changed.")
+
+        staging_dir = Path(job.staging_path).expanduser()
+
+        if staging_dir.is_symlink() or not staging_dir.is_dir():
+            raise ValueError("Staging directory is missing or invalid.")
+
+        metadata_path = staging_dir / "kernel-metadata.json"
+
+        if metadata_path.is_symlink() or not metadata_path.is_file():
+            raise ValueError("Staging metadata is missing or invalid.")
+
+        if (
+            not isinstance(job.staged_metadata_hash, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", job.staged_metadata_hash)
+        ):
+            raise ValueError("Confirmed staging metadata hash is missing or invalid.")
+
+        metadata_hash = sha256_file(metadata_path)
+        if metadata_hash != job.staged_metadata_hash:
+            raise ValueError("Staging metadata integrity hash has changed.")
+
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+
+        if not isinstance(metadata, dict):
+            raise ValueError("Invalid Kaggle kernel metadata.")
+
+        is_tpu = str(job.accelerator).startswith("Tpu")
+        expected_metadata_fields = {
+            "id": job.kernel_id,
+            "is_private": "true",
+            "language": "python",
+            "kernel_type": "notebook",
+            "enable_gpu": "true" if job.enable_gpu and not is_tpu and job.accelerator != "None" else "false",
+            "enable_tpu": "true" if is_tpu else "false",
+            "enable_internet": "true" if job.enable_internet else "false",
+            "dataset_sources": job.dataset_sources or [],
+            "competition_sources": job.competition_sources or [],
+            "kernel_sources": job.kernel_sources or [],
+            "model_sources": job.model_sources or [],
+        }
+        for field, expected_value in expected_metadata_fields.items():
+            if metadata.get(field) != expected_value:
+                raise ValueError(
+                    f"Staging metadata field {field!r} differs from the confirmed run."
+                )
+
+        code_file = metadata.get("code_file")
+
+        if (
+            not isinstance(code_file, str)
+            or not code_file
+            or "/" in code_file
+            or "\\" in code_file
+            or Path(code_file).name != code_file
+            or Path(code_file).suffix.lower() != ".ipynb"
+        ):
+            raise ValueError("Invalid notebook filename in staging metadata.")
+
+        if code_file != snapshot_path.name:
+            raise ValueError(
+                "Staging metadata points to a different notebook filename."
+            )
+
+        staged_notebook = staging_dir / code_file
+
+        if staged_notebook.is_symlink() or not staged_notebook.is_file():
+            raise ValueError("Staged notebook is missing or invalid.")
+
+        staged_hash = sha256_file(staged_notebook)
+        expected_staged_hash = job.staged_notebook_hash or job.source_hash
+
+        if not expected_staged_hash or staged_hash != expected_staged_hash:
+            raise ValueError("Staged notebook hash has changed.")
 
     def check_status(self, job_id: str) -> JobRecord:
         """Query Kaggle for latest kernel status via `kaggle kernels status`."""
         job = self.get_job(job_id)
         if not job:
             raise ValueError(f"Job '{job_id}' not found")
+
+        if job.remote_version_source == "operator_attestation":
+            # The operator attached an exact Kaggle version, but the current CLI
+            # status command addresses only the latest kernel version. Never let
+            # a newer external push overwrite the manually observed state.
+            return job
+
+        if job.status == JobStatus.UNKNOWN and job.status_uncertain:
+            # An unacknowledged submission has no trustworthy version selector.
+            # The latest kernel status could belong to a different run.
+            return job
 
         account = self.account_manager.get_account(job.account_id)
         if not account:
@@ -672,6 +1136,13 @@ class KaggleRunner:
         if not job:
             raise ValueError(f"Job '{job_id}' not found")
 
+        if job.remote_version_source == "operator_attestation":
+            return (
+                f"Logs are unavailable for manually reconciled version "
+                f"{job.remote_version_after}: the current Kaggle CLI logs command "
+                "addresses the latest kernel version, not a pinned version."
+            )
+
         account = self.account_manager.get_account(job.account_id)
         if not account:
             raise ValueError(f"Account '{job.account_id}' not found")
@@ -703,6 +1174,13 @@ class KaggleRunner:
         job = self.get_job(job_id)
         if not job:
             raise ValueError(f"Job '{job_id}' not found")
+
+        if job.remote_version_source == "operator_attestation":
+            raise ValueError(
+                f"Cannot download outputs for manually reconciled version "
+                f"{job.remote_version_after}: the current Kaggle CLI output command "
+                "addresses the latest kernel version, not a pinned version."
+            )
 
         account = self.account_manager.get_account(job.account_id)
         if not account:
@@ -747,6 +1225,11 @@ class KaggleRunner:
         job = self.get_job(job_id)
         if not job:
             raise ValueError(f"Job '{job_id}' not found")
+        if job.remote_version_source == "operator_attestation":
+            raise ValueError(
+                f"Cannot stop manually reconciled version {job.remote_version_after}: "
+                "kernel deletion is not scoped to an exact Kaggle version."
+            )
         if job.status not in STOPPABLE:
             raise ValueError(f"Job {job.id} is {job.status}; only QUEUED or RUNNING runs can be "
                              "stopped.")
@@ -847,14 +1330,17 @@ class KaggleRunner:
             job = self.get_job(job_id)
             if job is None:
                 raise ValueError(f"Job '{job_id}' not found")
-        if job.status == JobStatus.ERROR or not watch:
+        if job.status in (JobStatus.ERROR, JobStatus.UNKNOWN) or not watch:
             return job
 
         start_time = time.time()
         while time.time() - start_time < timeout:
             time.sleep(poll_interval)
             job = self.check_status(job_id)
-            if job.status in [JobStatus.COMPLETE, JobStatus.ERROR, JobStatus.CANCELLED]:
+            if job.status in [
+                JobStatus.COMPLETE, JobStatus.ERROR,
+                JobStatus.CANCELLED, JobStatus.UNKNOWN,
+            ]:
                 break
 
         if auto_download and job.status == JobStatus.COMPLETE:

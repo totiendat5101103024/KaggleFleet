@@ -496,9 +496,34 @@ class JobQueue:
             dep = items[ref]
             if dep.state in QueueState.OPEN:
                 return "waiting", None, f"waiting for queued {ref}"
+
             if dep.state != QueueState.DISPATCHED or not dep.job_id:
-                return "failed", None, f"{ref} is {dep.state}"
+                if not dep.job_id:
+                    return "failed", None, f"{ref} is {dep.state}"
+
+                job = self.runner.get_job(dep.job_id)
+                if job is None:
+                    return "failed", None, f"job {dep.job_id} is missing from history"
+
+                if job.status == JobStatus.UNKNOWN or job.status_uncertain:
+                    return (
+                        "waiting",
+                        job,
+                        f"waiting for manual reconciliation of {job.id}: push outcome unknown",
+                    )
+
+                if job.status in _DONE:
+                    return "done", job, ""
+
+                if job.status in _FAILED:
+                    return "failed", job, f"{job.id} ended {job.status}"
+
+                # A linked job that is still active must not be bypassed,
+                # even when the queue item itself is marked FAILED.
+                return "waiting", job, f"waiting for {job.id} ({job.status})"
+
             ref = dep.job_id
+
         job = self.runner.get_job(ref)
         if job is None:
             return "failed", None, f"job {ref} is missing from history"
@@ -506,6 +531,12 @@ class JobQueue:
             return "done", job, ""
         if job.status in _FAILED:
             return "failed", job, f"{job.id} ended {job.status}"
+        if job.status == JobStatus.UNKNOWN or job.status_uncertain:
+            return (
+                "waiting",
+                job,
+                f"waiting for manual reconciliation of {job.id}: push outcome unknown",
+            )
         return "waiting", job, f"waiting for {job.id} ({job.status})"
 
     def dependencies(self, item: QueueItem, items: dict[str, QueueItem] | None = None
@@ -533,30 +564,131 @@ class JobQueue:
 
     def recover(self) -> list[str]:
         """
-        Settle items left DISPATCHING by a worker that died mid-push. Call it
-        only while holding the worker lock, when no other dispatcher runs.
+        Settle items left DISPATCHING by a worker that died mid-push.
+        Call only while holding the worker lock.
         """
         fixed: list[str] = []
+        now = datetime.now(timezone.utc)
+
         for item in self.list():
             if item.state != QueueState.DISPATCHING:
                 continue
-            jobs = [j for j in self.runner.list_jobs(limit=100_000)
-                    if j.queue_item_id == item.id and j.id not in item.attempt_job_ids]
+
+            jobs = [
+                j for j in self.runner.list_jobs_strict(limit=100_000)
+                if j.queue_item_id == item.id and j.id not in item.attempt_job_ids
+            ]
             job = jobs[0] if jobs else None
+
             if job is None:
-                item.state = QueueState.PENDING          # nothing was staged or pushed
-            elif job.started_at:
-                item.state, item.job_id = QueueState.DISPATCHED, job.id
+                # No JobRecord means staging/push never reached durable job creation.
+                item.state = QueueState.PENDING
+                item.job_id = None
+                item.last_error = None
+                item.next_attempt_at = None
+
             else:
-                msg = ("The worker stopped while this run was being pushed, so it is unknown "
-                       "whether Kaggle started it. Check kaggle.com before queueing it again.")
-                item.state, item.job_id, item.last_error = QueueState.FAILED, job.id, msg
-                if job.status in _ACTIVE:
-                    job.status, job.error_message = JobStatus.ERROR, msg
+                phase = job.submission_phase or ""
+
+                confirmed = phase == "acknowledged" or bool(job.started_at)
+                rejected = (
+                    phase == "rejected"
+                    or (
+                        job.status == JobStatus.ERROR
+                        and job.exit_code is not None
+                        and phase not in {"push_invoked", "outcome_unknown"}
+                    )
+                )
+                uncertain = (
+                    job.status == JobStatus.UNKNOWN
+                    or job.status_uncertain
+                    or phase in {"push_invoked", "outcome_unknown"}
+                    or (
+                        bool(job.push_invoked_at)
+                        and not confirmed
+                        and not rejected
+                    )
+                )
+
+                if uncertain:
+                    # The write-ahead marker proves Kaggle may have received
+                    # the request. Never retry this job automatically.
+                    msg = job.error_message or (
+                        "Push outcome is unknown after worker interruption. "
+                        "Inspect Kaggle before retrying."
+                    )
+                    job.status = JobStatus.UNKNOWN
+                    job.status_uncertain = True
+                    job.submission_phase = "outcome_unknown"
+                    job.error_message = msg
                     self.runner.save_job(job)
+
+                    item.state = QueueState.FAILED
+                    item.job_id = job.id
+                    item.last_error = msg
+                    item.next_attempt_at = None
+
+                elif confirmed:
+                    item.state = QueueState.DISPATCHED
+                    item.job_id = job.id
+                    item.last_error = None
+                    item.next_attempt_at = None
+
+                elif rejected:
+                    # Preserve the normal queue retry policy for a definite
+                    # Kaggle rejection, including transient quota rejections.
+                    msg = job.error_message or "Kaggle rejected the push."
+                    item.attempts += 1
+
+                    if (
+                        job.exit_code is not None
+                        and is_transient_rejection(msg)
+                        and item.attempts < MAX_PUSH_ATTEMPTS
+                    ):
+                        delay = retry_delay(item.attempts)
+                        if job.id not in item.attempt_job_ids:
+                            item.attempt_job_ids.append(job.id)
+
+                        item.state = QueueState.PENDING
+                        item.job_id = None
+                        item.last_error = (
+                            f"Kaggle rejected the push "
+                            f"(attempt {item.attempts}): {msg}"
+                        )
+                        item.next_attempt_at = (
+                            now + timedelta(seconds=delay)
+                        ).isoformat()
+                    else:
+                        item.state = QueueState.FAILED
+                        item.job_id = job.id
+                        item.last_error = msg
+                        item.next_attempt_at = None
+
+                else:
+                    # A JobRecord exists, but the write-ahead marker proves
+                    # push_job was never invoked. Retrying is safe.
+                    msg = (
+                        "Worker stopped before Kaggle push was invoked; "
+                        "the staged job is safe to retry."
+                    )
+                    job.status = JobStatus.ERROR
+                    job.status_uncertain = False
+                    job.submission_phase = "not_invoked"
+                    job.error_message = job.error_message or msg
+                    self.runner.save_job(job)
+
+                    if job.id not in item.attempt_job_ids:
+                        item.attempt_job_ids.append(job.id)
+
+                    item.state = QueueState.PENDING
+                    item.job_id = None
+                    item.last_error = None
+                    item.next_attempt_at = None
+
             item.claimed_by = None
             self._update(item)
             fixed.append(item.id)
+
         self._ensure_chain_successors()
         return fixed
 
@@ -829,6 +961,22 @@ class JobQueue:
 
         job = self.runner.push_job(job.id, accelerator=job.accelerator, timeout=item.max_runtime,
                                    notify_rejection=False)
+
+        # An ambiguous submission must never be reported as dispatched or
+        # automatically retried. Keep the JobRecord UNKNOWN for reconciliation.
+        if job.status == JobStatus.UNKNOWN or job.status_uncertain:
+            message = job.error_message or (
+                "Push outcome is unknown. Inspect Kaggle before retrying."
+            )
+            self._fail(item, message, job=job)
+            return {
+                "item_id": item.id,
+                "event": "failed",
+                "job_id": job.id,
+                "reason": message,
+                "outcome_uncertain": True,
+            }
+
         if job.status != JobStatus.ERROR:
             item.state, item.claimed_by, item.last_error = QueueState.DISPATCHED, None, None
             item.next_attempt_at = None

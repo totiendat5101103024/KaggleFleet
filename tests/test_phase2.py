@@ -259,18 +259,99 @@ class TestDispatch(Phase2Base):
         for it in items:
             it.state = QueueState.DISPATCHING
             self.queue._update(it)
-        # b: staged and pushed before the crash; c: staged, push outcome unknown.
-        pushed = self.runner.submit_job(RunOptions(notebook="prepare.ipynb", account_id="alice"),
-                                        queue_item_id=b.id)
+
+        # b: push was acknowledged; c: staged, but push was never invoked.
+        pushed = self.runner.submit_job(
+            RunOptions(notebook="prepare.ipynb", account_id="alice"),
+            queue_item_id=b.id,
+        )
         self.runner.push_job(pushed.id)
-        unknown = self.runner.submit_job(RunOptions(notebook="train.ipynb", account_id="bob"),
-                                         queue_item_id=c.id)
+        staged = self.runner.submit_job(
+            RunOptions(notebook="train.ipynb", account_id="bob"),
+            queue_item_id=c.id,
+        )
+
         self.queue.recover()
+
         self.assertEqual(self.item(a.id).state, QueueState.PENDING)
         self.assertEqual(self.item(b.id).state, QueueState.DISPATCHED)
         self.assertEqual(self.item(b.id).job_id, pushed.id)
-        self.assertEqual(self.item(c.id).state, QueueState.FAILED)
-        self.assertEqual(self.runner.get_job(unknown.id).status, JobStatus.ERROR)
+
+        recovered = self.item(c.id)
+        self.assertEqual(recovered.state, QueueState.PENDING)
+        self.assertIsNone(recovered.job_id)
+        self.assertIn(staged.id, recovered.attempt_job_ids)
+
+        old_job = self.runner.get_job(staged.id)
+        self.assertEqual(old_job.status, JobStatus.ERROR)
+        self.assertEqual(old_job.submission_phase, "not_invoked")
+
+    def test_recover_unknown_push_is_not_retried_or_bypassed_by_dependency(self):
+        parent = self.enqueue(account="alice")
+        child = self.enqueue(
+            account="alice",
+            depends_on=[parent.id],
+            on_failure="continue",
+        )
+
+        parent_item = self.item(parent.id)
+        parent_item.state = QueueState.DISPATCHING
+        self.queue._update(parent_item)
+
+        job = self.runner.submit_job(
+            RunOptions(notebook="train.ipynb", account_id="alice"),
+            queue_item_id=parent.id,
+        )
+        # Simulate a process crash after the durable write-ahead marker.
+        job.push_invoked_at = datetime.now(timezone.utc).isoformat()
+        job.submission_phase = "push_invoked"
+        self.runner.save_job(job)
+
+        self.queue.recover()
+
+        recovered_item = self.item(parent.id)
+        recovered_job = self.runner.get_job(job.id)
+        self.assertEqual(recovered_item.state, QueueState.FAILED)
+        self.assertEqual(recovered_item.job_id, job.id)
+        self.assertEqual(recovered_job.status, JobStatus.UNKNOWN)
+        self.assertTrue(recovered_job.status_uncertain)
+        self.assertEqual(recovered_job.submission_phase, "outcome_unknown")
+
+        state, _, reason = self.queue.dependencies(self.item(child.id))
+        self.assertEqual(state, "waiting")
+        self.assertIn("manual reconciliation", reason)
+
+        self.queue.dispatch_ready()
+        self.assertEqual(self.kaggle.pushes(), [])
+
+    def test_recover_retries_only_definite_transient_rejection(self):
+        item = self.enqueue(account="alice")
+        claimed = self.item(item.id)
+        claimed.state = QueueState.DISPATCHING
+        self.queue._update(claimed)
+
+        job = self.runner.submit_job(
+            RunOptions(notebook="train.ipynb", account_id="alice"),
+            queue_item_id=item.id,
+        )
+        job.status = JobStatus.ERROR
+        job.exit_code = 1
+        job.error_message = (
+            "Kernel push error: Maximum batch GPU session count of 2 reached."
+        )
+        job.push_invoked_at = datetime.now(timezone.utc).isoformat()
+        job.submission_phase = "rejected"
+        self.runner.save_job(job)
+
+        self.queue.recover()
+
+        recovered = self.item(item.id)
+        self.assertEqual(recovered.state, QueueState.PENDING)
+        self.assertEqual(recovered.attempts, 1)
+        self.assertIsNone(recovered.job_id)
+        self.assertIn(job.id, recovered.attempt_job_ids)
+        self.assertIsNotNone(recovered.next_attempt_at)
+        self.assertEqual(self.runner.get_job(job.id).status, JobStatus.ERROR)
 
 
 class TestWorker(Phase2Base):
@@ -377,16 +458,82 @@ class TestApiAndCli(Phase2Base):
 
     def test_launch_skips_thread_when_worker_runs(self):
         self.runner.run_job_async = MagicMock()
-        w = FleetWorker(self.runner, reload_notifier=False)
-        w.start()
-        self.addCleanup(w.release)
-        status, body = self.api.dispatch("POST", "/api/runs", body_data={
-            "notebook": "train.ipynb", "account_id": "alice"})
+        worker = FleetWorker(self.runner, reload_notifier=False)
+        worker.start()
+        self.addCleanup(worker.release)
+
+        status, prepared = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "train.ipynb",
+            "account_id": "alice",
+            "auto_download": False,
+        })
+        self.assertEqual(status, 200, prepared)
+        self.assertTrue(prepared["ok"], prepared)
+
+        status, body = self.api.dispatch(
+            "POST",
+            f"/api/confirmations/{prepared['confirmation_id']}/confirm",
+            body_data={"token": prepared["token"]},
+        )
         self.assertEqual(status, 201, body)
         self.runner.run_job_async.assert_not_called()
-        self.assertTrue(body["job"]["auto_download"])
-        status, body = self.api.dispatch("GET", "/api/status")
-        self.assertTrue(body["worker"]["running"])
+        self.assertFalse(body["job"]["auto_download"])
+
+        status, status_body = self.api.dispatch("GET", "/api/status")
+        self.assertEqual(status, 200, status_body)
+        self.assertTrue(status_body["worker"]["running"])
+
+    def test_api_unknown_push_is_not_success_or_auto_monitored(self):
+        self.kaggle.push_exc = TimeoutError("timed out")
+        self.runner.run_job_async = MagicMock()
+
+        status, prepared = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "train.ipynb",
+            "account_id": "alice",
+            "max_chains": 1,
+            "auto_download": False,
+        })
+        self.assertEqual(status, 200, prepared)
+        self.assertTrue(prepared["ok"], prepared)
+
+        status, body = self.api.dispatch(
+            "POST",
+            f"/api/confirmations/{prepared['confirmation_id']}/confirm",
+            body_data={"token": prepared["token"]},
+        )
+        self.assertEqual(status, 202, body)
+        self.assertFalse(body["success"])
+        self.assertTrue(body["uncertain"])
+        self.assertFalse(body["retry_safe"])
+        self.assertEqual(body["job"]["status"], JobStatus.UNKNOWN)
+        self.assertNotIn("next_chunk", body)
+        self.runner.run_job_async.assert_not_called()
+        self.assertEqual(self.queue.list(), [])
+
+        # A consumed confirmation must not be replayable.
+        replay_status, replay = self.api.dispatch(
+            "POST",
+            f"/api/confirmations/{prepared['confirmation_id']}/confirm",
+            body_data={"token": prepared["token"]},
+        )
+        self.assertEqual(replay_status, 409, replay)
+
+    def test_cli_unknown_push_is_not_success_or_chained(self):
+        self.kaggle.push_exc = TimeoutError("timed out")
+
+        code, body = self.run_cli(
+            "run", "push", "train.ipynb",
+            "--account", "alice",
+            "--max-chains", "2",
+            "--json",
+        )
+
+        self.assertEqual(code, 1)
+        self.assertFalse(body["success"])
+        self.assertTrue(body["outcome_uncertain"])
+        self.assertEqual(body["job"]["status"], JobStatus.UNKNOWN)
+        self.assertNotIn("next_chunk", body)
+        self.assertEqual(self.queue.list(), [])
 
     def test_server_runs_embedded_worker_once(self):
         srv = KaggleFleetServer(port=0, account_manager=self.mgr, runner=self.runner,

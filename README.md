@@ -461,6 +461,12 @@ kfleet serve                       # http://127.0.0.1:8080
 kfleet serve --port 9000 --open
 ```
 
+The panel binds to `127.0.0.1` by default. It has no login: do not expose it directly
+on an untrusted network. Binding to `0.0.0.0` or `::` does not disable the API Host
+allowlist; add `--allow-host <hostname-or-IP>` for each non-loopback name used to
+reach the panel. This is a DNS-rebinding/Host check, not authentication. For remote
+access, prefer an SSH tunnel or a trusted reverse proxy that provides authentication.
+
 The panel has five views:
 
 - **Accounts:** add, test, switch and remove accounts, with each account's estimated GPU hours this quota week and a countdown to the weekly reset.

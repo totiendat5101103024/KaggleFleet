@@ -637,6 +637,26 @@ def cmd_run_push(args: argparse.Namespace, runner: KaggleRunner) -> int:
             print(f"{Style.RED}[!] Push failed:{Style.RESET}\n{job.error_message}", file=sys.stderr)
             return 1
 
+        if job.status == JobStatus.UNKNOWN or job.status_uncertain:
+            message = job.error_message or (
+                "Push outcome is unknown. Inspect Kaggle before retrying."
+            )
+            if args.json:
+                emit({
+                    "success": False,
+                    "outcome_uncertain": True,
+                    "error": message,
+                    "job": job.to_dict(),
+                    "notes": notes,
+                })
+            else:
+                print(
+                    f"{Style.YELLOW}[!] Push outcome is unknown; "
+                    f"inspect Kaggle before retrying:{Style.RESET}\n{message}",
+                    file=sys.stderr,
+                )
+            return 1
+
         extra: dict[str, Any] = {}
         if synced:
             extra["datasets"] = synced
@@ -1861,8 +1881,9 @@ def _build_subcommands(subparsers: Any) -> None:
     p_srv.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
     p_srv.add_argument("--open", action="store_true", help="Open browser on start")
     p_srv.add_argument("--allow-host", action="append", metavar="HOST",
-                       help="Extra hostname the panel may be reached as (repeatable), "
-                            "e.g. when behind a reverse proxy")
+                       help="Extra hostname accepted by API Host checks (repeatable; "
+                            "required for non-loopback access on wildcard binds). "
+                            "Does not add authentication.")
     p_srv.add_argument("--no-worker", action="store_true",
                        help="Do not run the background worker inside the server")
 
