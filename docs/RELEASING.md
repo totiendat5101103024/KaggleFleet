@@ -1,10 +1,12 @@
 # Releasing KaggleFleet
 
-Releases are automated from `main`. After a PR updates `__version__` and `CHANGELOG.md`,
-[`.github/workflows/auto-release.yml`](../.github/workflows/auto-release.yml) creates
-`vX.Y.Z` when that tag does not already exist. The tag then starts
-[`.github/workflows/release.yml`](../.github/workflows/release.yml), which verifies that the
-commit is on `main`, builds the sdist and wheel, publishes them to PyPI, and creates a
+Releases are automated from `main`. After a PR updates `__version__` and
+`CHANGELOG.md` is merged, the Auto Release workflow waits for CI to pass on the
+latest `main` commit. It creates `vX.Y.Z` when that tag does not already exist,
+then explicitly dispatches the Release workflow using `workflow_dispatch`.
+This explicit dispatch is required because a tag push made with `GITHUB_TOKEN`
+does not trigger another workflow. The Release workflow verifies that the commit
+is on `main`, builds the sdist and wheel, publishes them to PyPI, and creates a
 GitHub release with notes from `CHANGELOG.md`.
 
 ## One-time setup

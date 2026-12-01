@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-01
+
+### Added
+- Notebook registry for local workspace notebooks and Kaggle notebook references,
+  with ownership and source metadata.
+- Read-only preflight and immutable, SHA-256-verified local notebook snapshots.
+- Explicit Save & Run All review and single-use confirmation flow.
+- Staged notebook and kernel metadata integrity verification before submission.
+- Crash recovery and operator-driven reconciliation for ambiguous UNKNOWN outcomes,
+  including verified Kaggle version association.
+- Real-browser end-to-end coverage for confirmation, cancellation and recovery flows.
+
+### Changed
+- Run-now submission uses Preflight, Review and Confirm instead of direct submission.
+- Job history reads fail closed in safety-critical submission and recovery paths.
+- HTTP request validation, Host/Origin checks and request-size limits are stricter.
+- Queue and Sweep retain their automatic output-download preference independently
+  of the Run-now confirmation flow.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added
