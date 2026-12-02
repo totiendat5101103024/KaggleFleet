@@ -353,7 +353,7 @@ class JobQueue:
             pass  # notifications must never interrupt a queue operation
 
     def add(self, options: RunOptions, **kwargs: Any) -> QueueItem:
-        """Validate and queue a run (see \`prepare\` for the arguments)."""
+        """Validate and queue a run (see `prepare` for the arguments)."""
         item = self.prepare(options, **kwargs)
         self._update(item)
         self._notify_added([item])

@@ -1218,7 +1218,7 @@ function renderJobs() {
             <button class="btn btn-sm btn-ghost" data-job="download" data-id="${esc(j.id)}" title="Download outputs" ${done && !latestOnlyBlocked ? "" : "disabled"}>${icon("download")}</button>
             <button class="btn btn-sm btn-ghost" data-job="files" data-id="${esc(j.id)}" title="Browse downloaded outputs" ${j.output_dir ? "" : "disabled"}>${icon("folder")}</button>
             ${canReconcile ? `<button class="btn btn-sm btn-primary" data-job="reconcile" data-id="${esc(j.id)}">${operatorPinned ? "Update verified status" : "Reconcile"}</button>` : ""}
-            ${["QUEUED", "RUNNING"].includes(j.status) && !latestOnlyBlocked ? `<button class="btn btn-sm btn-ghost btn-danger" data-job="stop" data-id="${esc(j.id)}" title="Stop this run (deletes the kernel on Kaggle)">${icon("stop")}</button>` : ""}
+            ${["SUBMITTED", "QUEUED", "RUNNING"].includes(j.status) && !latestOnlyBlocked ? `<button class="btn btn-sm btn-ghost btn-danger" data-job="stop" data-id="${esc(j.id)}" title="Stop this run (deletes the kernel on Kaggle)">${icon("stop")}</button>` : ""}
           </span>
         </td>
       </tr>`;

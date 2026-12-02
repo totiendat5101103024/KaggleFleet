@@ -1301,7 +1301,7 @@ class KaggleRunner:
                 "kernel deletion is not scoped to an exact Kaggle version."
             )
         if job.status not in STOPPABLE:
-            raise ValueError(f"Job {job.id} is {job.status}; only QUEUED or RUNNING runs can be "
+            raise ValueError(f"Job {job.id} is {job.status}; only SUBMITTED, QUEUED or RUNNING runs can be "
                              "stopped.")
         if self._superseded(job):
             raise ValueError(f"{job.kernel_id} was pushed again after job {job.id}, so the session "
