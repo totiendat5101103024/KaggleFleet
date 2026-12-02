@@ -178,6 +178,28 @@ class TestLifecycleNotifications(Phase2Base):
         self.assertIn("PENDING: 2", events[0].message)
 
 
+    def test_queue_add_notification_always_includes_new_item_when_queue_is_long(self):
+        existing = [
+            self.queue.prepare(
+                RunOptions(notebook="train.ipynb", account_id="alice"),
+                priority=5,
+            )
+            for _ in range(12)
+        ]
+        self.queue.add_many(existing)
+        self.runner.notifier.reset_mock()
+
+        new_item = self.queue.add(
+            RunOptions(notebook="prepare.ipynb", account_id="bob"),
+            priority=-1,
+        )
+        event = self.events("QUEUE_ADDED")[0]
+        self.assertIn(new_item.id, event.message)
+        self.assertIn("prepare.ipynb", event.message)
+        self.assertIn("Position: 13", event.message)
+        self.assertIn("NEW", event.message)
+
+
 class TestDispatch(Phase2Base):
     def test_dispatches_by_priority_and_respects_session_limit(self):
         low = self.enqueue("prepare.ipynb", account="alice", priority=0)

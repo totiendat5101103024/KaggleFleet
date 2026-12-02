@@ -324,8 +324,13 @@ class JobQueue:
 
             ordered = self.list(include_finished=False)
             positions = {item.id: index + 1 for index, item in enumerate(ordered)}
+            new_ids = {item.id for item in items}
+            newly_added = [item for item in ordered if item.id in new_ids]
+            existing = [item for item in ordered if item.id not in new_ids]
+            displayed = newly_added[:10]
+            displayed.extend(existing[:max(0, 10 - len(displayed))])
             lines = [f"{len(items)} notebook run(s) added to KaggleFleet Queue."]
-            for item in ordered[:10]:
+            for item in displayed:
                 notebook = Path(item.options.get("notebook") or "notebook").name
                 account_ref = item.options.get("account_id")
                 if not account_ref:
@@ -337,11 +342,18 @@ class JobQueue:
                     account_label = account.username if account else str(account_ref)
                 position = positions.get(item.id)
                 position_text = f" | Position: {position}" if position is not None else ""
+                marker = "NEW" if item.id in new_ids else item.state
                 lines.append(
-                    f"- {notebook} | Account: {account_label} | Queue ID: {item.id}{position_text}"
+                    f"- {marker} | {notebook} | Account: {account_label} | "
+                    f"Priority: {item.priority} | Queue ID: {item.id}{position_text}"
                 )
-            if len(ordered) > 10:
-                lines.append(f"- ...and {len(ordered) - 10} more queued item(s)")
+            hidden_new = max(0, len(newly_added) - 10)
+            hidden_total = max(0, len(ordered) - len(displayed))
+            hidden_existing = max(0, hidden_total - hidden_new)
+            if hidden_new:
+                lines.append(f"- ...and {hidden_new} newly added item(s)")
+            if hidden_existing:
+                lines.append(f"- ...and {hidden_existing} other pending item(s)")
 
             counts = self.counts()
             states = (QueueState.PENDING, QueueState.DISPATCHING, QueueState.DISPATCHED,
