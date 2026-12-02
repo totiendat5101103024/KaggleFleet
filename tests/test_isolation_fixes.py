@@ -172,14 +172,14 @@ class TestRunLifecycle(_Base):
         self.assertIn("Maximum batch GPU session", job.error_message)
 
     @patch("subprocess.run")
-    def test_failed_status_query_keeps_running_status(self, run):
+    def test_failed_status_query_keeps_submitted_status(self, run):
         run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
         self.runner.push_job(self.job.id)
         run.return_value = MagicMock(
             returncode=1, stdout="",
             stderr="HTTPSConnectionPool: Max retries exceeded (NameResolutionError)")
         job = self.runner.check_status(self.job.id)
-        self.assertEqual(job.status, JobStatus.RUNNING)
+        self.assertEqual(job.status, JobStatus.SUBMITTED)
         run.return_value = MagicMock(returncode=0, stderr="",
                                      stdout='x has status "KernelWorkerStatus.ERROR"')
         self.assertEqual(self.runner.check_status(self.job.id).status, JobStatus.ERROR)
