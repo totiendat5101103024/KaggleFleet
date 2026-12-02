@@ -1905,8 +1905,8 @@ def _build_subcommands(subparsers: Any) -> None:
                            help="Command; gets event JSON on stdin and KFLEET_* environment variables")
     p_ntf_ev = _add(ntf_sub, "events", help="Choose which events notify")
     p_ntf_ev.add_argument("events", nargs="+", metavar="EVENT",
-                          help="COMPLETE DOWNLOADED ERROR CANCELLED QUEUE_EMPTY TOKEN_INVALID "
-                               "PIPELINE_DONE QUOTA_DIGEST RUN_REPORT")
+                          help="QUEUE_ADDED PUSHED KAGGLE_QUEUED RUNNING COMPLETE DOWNLOADED "
+                               "ERROR CANCELLED QUEUE_EMPTY TOKEN_INVALID PIPELINE_DONE QUOTA_DIGEST RUN_REPORT")
     p_ntf_rm = _add(ntf_sub, "remove", help="Remove a channel")
     p_ntf_rm.add_argument("channel", choices=["telegram", "webhook", "command"])
     _add(ntf_sub, "test", help="Send a test notification to every channel")

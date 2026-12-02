@@ -205,6 +205,7 @@ class JobRecord:
     confirmed_at: str | None = None
     last_checked_at: str | None = None
     status_uncertain: bool = False
+    notification_events: list[str] = field(default_factory=list)
     submission_phase: str | None = None
     push_invoked_at: str | None = None
     reservation_id: str | None = None
@@ -262,6 +263,7 @@ class JobRecord:
             confirmed_at=data.get("confirmed_at"),
             last_checked_at=data.get("last_checked_at"),
             status_uncertain=bool(data.get("status_uncertain", False)),
+            notification_events=list(data.get("notification_events") or []),
             submission_phase=data.get("submission_phase"),
             push_invoked_at=data.get("push_invoked_at"),
             reservation_id=data.get("reservation_id"),

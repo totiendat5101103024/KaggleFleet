@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Queue lifecycle notifications for queue entry and queue snapshot, accepted Kaggle pushes, Kaggle-side queued state, and confirmed running state.
+- Distinct SUBMITTED state and submitted timestamp after push acknowledgement; RUNNING now means Kaggle confirmed execution.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added

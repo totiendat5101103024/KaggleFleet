@@ -314,6 +314,32 @@ class KaggleRunner:
         except Exception:
             pass  # notifications must never break the main workflow
 
+    def _notify_once(self, event_type: str, job: JobRecord, message: str) -> None:
+        """Atomically claim a per-job event so concurrent pollers cannot duplicate it."""
+        if not self.notifier:
+            return
+        try:
+            claimed = False
+            with self._lock, self.storage.transaction():
+                doc = self.storage.load_jobs_strict()
+                for raw in doc["jobs"]:
+                    if raw.get("id") != job.id:
+                        continue
+                    sent = list(raw.get("notification_events") or [])
+                    if event_type in sent:
+                        job.notification_events = sent
+                        return
+                    sent.append(event_type)
+                    raw["notification_events"] = sent
+                    job.notification_events = sent
+                    self.storage.save_jobs(doc)
+                    claimed = True
+                    break
+            if claimed:
+                self._notify(event_type, job, message)
+        except Exception:
+            pass  # notifications must never break the main workflow
+
     def list_jobs(self, account_id: str | None = None, limit: int = 50) -> list[JobRecord]:
         """List past and current jobs for display, newest first.
 
@@ -485,6 +511,11 @@ class KaggleRunner:
             for idx, item in enumerate(jobs_list):
                 if item.get("id") == job.id:
                     record = job.to_dict()
+                    record["notification_events"] = list(dict.fromkeys(
+                        list(item.get("notification_events") or [])
+                        + list(job.notification_events or [])
+                    ))
+                    job.notification_events = record["notification_events"]
                     if item.get("stopped_at") and not job.stopped_at:
                         # `run stop` deleted the kernel while this copy was being
                         # polled; a stale RUNNING must not bring the job back.
@@ -922,7 +953,7 @@ class KaggleRunner:
                     job.last_log_snippet = job.error_message
 
                     if notify_rejection:
-                        self._notify(
+                        self._notify_once(
                             "ERROR",
                             job,
                             f"Kaggle rejected the push: {job.error_message}",
@@ -955,6 +986,15 @@ class KaggleRunner:
                 job.last_log_snippet = job.error_message
 
             self.save_job(job)
+            if job.submission_phase == "acknowledged":
+                version = (f" Kaggle version {job.remote_version_after}."
+                           if job.remote_version_after else "")
+                self._notify_once(
+                    "PUSHED",
+                    job,
+                    f"Kaggle accepted the notebook push for {job.kernel_id}.{version} "
+                    "Waiting for Kaggle to schedule execution.",
+                )
             return job
 
     def _verify_controller_source_integrity(
@@ -1108,21 +1148,42 @@ class KaggleRunner:
                 if not job.completed_at:
                     job.completed_at = utc_now_iso()
 
-            # Notify on transitions only: `run status` may be polled many times,
-            # and a DOWNLOADED job that Kaggle reports "complete" is not news.
+            transitions: list[tuple[str, str]] = []
             if job.status != previous and previous != JobStatus.DOWNLOADED:
-                if job.status == JobStatus.COMPLETE:
-                    self._notify("COMPLETE", job,
-                                 f"Kernel {job.kernel_id} finished successfully.")
+                if job.status == JobStatus.QUEUED:
+                    transitions.append((
+                        "KAGGLE_QUEUED",
+                        f"Kaggle placed {job.kernel_id} in its execution queue.",
+                    ))
+                elif job.status == JobStatus.RUNNING:
+                    transitions.append((
+                        "RUNNING",
+                        f"Kernel {job.kernel_id} is now running on Kaggle.",
+                    ))
+                elif job.status == JobStatus.COMPLETE:
+                    transitions.append(("COMPLETE", f"Kernel {job.kernel_id} finished successfully."))
                 elif job.status == JobStatus.ERROR:
-                    self._notify("ERROR", job, f"Kernel {job.kernel_id} failed: {output[:500]}")
+                    transitions.append(("ERROR", f"Kernel {job.kernel_id} failed: {output[:500]}"))
                 elif job.status == JobStatus.CANCELLED:
-                    self._notify("CANCELLED", job, f"Kernel {job.kernel_id} was cancelled.")
+                    transitions.append(("CANCELLED", f"Kernel {job.kernel_id} was cancelled."))
 
             job.last_log_snippet = output
             if job.status in _FINISHED and job.runtime_seconds is None:
                 self._record_runtime(job)
             self.save_job(job)
+
+            # Recover a missed push acknowledgement event after a process restart.
+            if job.submission_phase == "acknowledged":
+                version = (f" Kaggle version {job.remote_version_after}."
+                           if job.remote_version_after else "")
+                self._notify_once(
+                    "PUSHED",
+                    job,
+                    f"Kaggle accepted the notebook push for {job.kernel_id}.{version} "
+                    "Waiting for Kaggle to schedule execution.",
+                )
+            for event_type, message in transitions:
+                self._notify_once(event_type, job, message)
 
         except Exception as e:
             job.last_log_snippet = f"Status check error: {e}"
@@ -1276,7 +1337,7 @@ class KaggleRunner:
             job.error_message = (f"Stopped with `kfleet run stop`: kernel {job.kernel_id} was "
                                  "deleted on Kaggle.")
             self.save_job(job)
-        self._notify("CANCELLED", job, f"Kernel {job.kernel_id} was stopped (kernel deleted).")
+        self._notify_once("CANCELLED", job, f"Kernel {job.kernel_id} was stopped (kernel deleted).")
         return {"stopped": True, "job": job.to_dict(), "kernel_deleted": job.kernel_id,
                 "saved_outputs": saved, "warnings": warnings}
 

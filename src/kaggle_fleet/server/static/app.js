@@ -957,6 +957,8 @@ async function submitEdit(ev) {
 
 // ----------------------------------------------------------------- settings
 const EVENT_HELP = {
+  QUEUE_ADDED: "notebook added to KaggleFleet Queue", PUSHED: "Kaggle accepted the notebook push",
+  KAGGLE_QUEUED: "Kaggle placed the notebook in its execution queue", RUNNING: "notebook execution started on Kaggle",
   COMPLETE: "run finished", DOWNLOADED: "outputs downloaded", ERROR: "run failed", CANCELLED: "run cancelled",
   QUEUE_EMPTY: "queue drained", TOKEN_INVALID: "sign-in stopped working", PIPELINE_DONE: "pipeline finished",
   QUOTA_DIGEST: "weekly unused-quota digest", RUN_REPORT: "run summary after download",
