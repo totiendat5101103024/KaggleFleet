@@ -30,7 +30,7 @@ _PUSH_VERSION = re.compile(
     r"\bKernel version\s+(\d+)\s+successfully pushed\b", re.IGNORECASE
 )
 # Runs `stop_job` may end: the ones live on Kaggle.
-STOPPABLE = (JobStatus.QUEUED, JobStatus.RUNNING)
+STOPPABLE = (JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING)
 _LOG_TIME = re.compile(r'"time"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
 _QUOTA_NOTE = re.compile(r"(\d+(?:\.\d+)?)\s*h", re.IGNORECASE)
 # `kaggle kernels status` prints: <user>/<slug> has status "KernelWorkerStatus.RUNNING"
@@ -397,12 +397,16 @@ class KaggleRunner:
 
         for job in self.list_jobs_strict(limit=10_000):
             u = usage.setdefault(job.account_id, empty_usage())
-            if job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+            if job.status in (JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING):
                 u["active_jobs"] += 1
             kind = accelerator_kind(job)
             if kind is None:
                 continue
             start = parse(job.started_at)
+            if start is None and job.runtime_seconds is not None:
+                completed = parse(job.completed_at)
+                if completed is not None:
+                    start = completed - timedelta(seconds=max(0.0, float(job.runtime_seconds)))
             if start is None:
                 continue
             if job.runtime_seconds is not None:
@@ -444,11 +448,11 @@ class KaggleRunner:
         for job in jobs:
             # `kernels logs` returns the newest version's logs only, so a job
             # that was re-pushed under the same slug can't be measured.
-            if (job.runtime_seconds is not None or not job.started_at
+            if (job.runtime_seconds is not None or not (job.started_at or job.submitted_at)
                     or latest[job.kernel_id] != job.id
                     or accelerator_kind(job) is None
                     or job.status not in _FINISHED
-                    or (job.completed_at or job.started_at) < since.isoformat()):
+                    or (job.completed_at or job.started_at or job.submitted_at) < since.isoformat()):
                 continue
             if self._record_runtime(job):
                 self.save_job(job)
@@ -494,10 +498,11 @@ class KaggleRunner:
 
     def _superseded(self, job: JobRecord) -> bool:
         """True when a newer job pushed the same kernel (so Kaggle reports that one)."""
-        if not job.kernel_id or not job.started_at:
+        if not job.kernel_id or not (job.submitted_at or job.started_at):
             return False
         for j in self.storage.load_jobs_strict()["jobs"]:
-            if (j.get("kernel_id") == job.kernel_id and j.get("id") != job.id and j.get("started_at")
+            if (j.get("kernel_id") == job.kernel_id and j.get("id") != job.id
+                    and (j.get("submitted_at") or j.get("started_at"))
                     and (j.get("created_at") or "") > (job.created_at or "")):
                 return True
         return False
@@ -928,8 +933,10 @@ class KaggleRunner:
                 rejected = "kernel push error" in output.lower()
 
                 if proc.returncode == 0 and not rejected:
-                    job.status = JobStatus.RUNNING
-                    job.started_at = utc_now_iso()
+                    # Push acknowledgement is not proof that execution started.
+                    job.status = JobStatus.SUBMITTED
+                    job.submitted_at = utc_now_iso()
+                    job.started_at = None
                     job.exit_code = 0
                     job.error_message = None
                     job.status_uncertain = False
@@ -1138,6 +1145,8 @@ class KaggleRunner:
                     job.completed_at = utc_now_iso()
             elif state in (JobStatus.RUNNING, JobStatus.QUEUED):
                 job.status = state
+                if state == JobStatus.RUNNING and not job.started_at:
+                    job.started_at = utc_now_iso()
             elif state == JobStatus.ERROR:
                 job.status = JobStatus.ERROR
                 job.error_message = output

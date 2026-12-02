@@ -175,6 +175,7 @@ class JobRecord:
     model_sources: list[str] = field(default_factory=list)
     status: str = JobStatus.SUBMITTED
     created_at: str = field(default_factory=utc_now_iso)
+    submitted_at: str | None = None
     started_at: str | None = None
     completed_at: str | None = None
     runtime_seconds: float | None = None   # execution time reported by Kaggle's logs
@@ -233,6 +234,7 @@ class JobRecord:
             model_sources=data.get("model_sources", []),
             status=data.get("status", JobStatus.SUBMITTED),
             created_at=data.get("created_at") or utc_now_iso(),
+            submitted_at=data.get("submitted_at"),
             started_at=data.get("started_at"),
             completed_at=data.get("completed_at"),
             runtime_seconds=data.get("runtime_seconds"),

@@ -325,7 +325,7 @@ class JobQueue:
             ordered = self.list(include_finished=False)
             positions = {item.id: index + 1 for index, item in enumerate(ordered)}
             lines = [f"{len(items)} notebook run(s) added to KaggleFleet Queue."]
-            for item in items[:10]:
+            for item in ordered[:10]:
                 notebook = Path(item.options.get("notebook") or "notebook").name
                 account_ref = item.options.get("account_id")
                 if not account_ref:
@@ -340,8 +340,8 @@ class JobQueue:
                 lines.append(
                     f"- {notebook} | Account: {account_label} | Queue ID: {item.id}{position_text}"
                 )
-            if len(items) > 10:
-                lines.append(f"- ...and {len(items) - 10} more run(s)")
+            if len(ordered) > 10:
+                lines.append(f"- ...and {len(ordered) - 10} more queued item(s)")
 
             counts = self.counts()
             states = (QueueState.PENDING, QueueState.DISPATCHING, QueueState.DISPATCHED,
