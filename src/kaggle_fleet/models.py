@@ -175,8 +175,8 @@ class JobRecord:
     model_sources: list[str] = field(default_factory=list)
     status: str = JobStatus.SUBMITTED
     created_at: str = field(default_factory=utc_now_iso)
-    submitted_at: str | None = None
-    started_at: str | None = None
+    submitted_at: str | None = None  # Kaggle accepted the push
+    started_at: str | None = None    # Kaggle-confirmed execution start
     completed_at: str | None = None
     runtime_seconds: float | None = None   # execution time reported by Kaggle's logs
     output_dir: str | None = None

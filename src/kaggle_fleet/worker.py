@@ -4,9 +4,9 @@ Background worker for KaggleFleet: `kfleet worker`, and the same loop inside
 
 Every tick the worker:
 
-1. polls every job that is QUEUED or RUNNING on Kaggle (so a restart picks up
-   where the last process stopped), which also records run times and sends
-   notifications on status changes;
+1. polls every acknowledged SUBMITTED, QUEUED or RUNNING job on Kaggle (so a
+   restart picks up where the last process stopped), which also records run
+   times and sends notifications on status changes;
 2. downloads the outputs of finished jobs that asked for it (`auto_download`);
 3. pushes queued runs whose turn has come (see `scheduler.JobQueue`);
 4. runs the sign-in watchdog and quota digest when they are due

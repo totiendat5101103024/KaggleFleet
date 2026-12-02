@@ -374,11 +374,12 @@ class KaggleRunner:
 
         Kaggle's weekly quota resets at a fixed moment (see
         `config.quota_window`), so only time since the last reset counts.
-        A run's length is the execution time from its Kaggle logs when known
-        (`runtime_seconds`); otherwise it is push -> observed end, capped at
-        Kaggle's 12 h session limit, so a hub that was offline when a run
-        finished can no longer bill it for the whole gap. GPU and TPU quotas
-        are separate. Only jobs launched through KaggleFleet are counted.
+        A run's length uses Kaggle log runtime when known (`runtime_seconds`);
+        otherwise it uses the confirmed RUNNING -> observed-end interval, capped
+        at Kaggle's 12 h session limit. A run that finishes between polls can be
+        estimated from log runtime. SUBMITTED/QUEUED wait time is not billed as
+        execution time. GPU and TPU quotas are separate. Only jobs launched
+        through KaggleFleet are counted.
         """
         from datetime import datetime, timedelta, timezone
 
