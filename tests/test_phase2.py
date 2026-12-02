@@ -125,6 +125,81 @@ class TestQueueAdd(Phase2Base):
         self.assertIsNotNone(b)
 
 
+class TestLifecycleNotifications(Phase2Base):
+    def test_queue_add_notifies_with_notebook_account_and_snapshot(self):
+        item = self.enqueue(notebook="prepare.ipynb", account="alice")
+        events = self.events("QUEUE_ADDED")
+        self.assertEqual(len(events), 1)
+        self.assertIn("prepare.ipynb", events[0].message)
+        self.assertIn("alice", events[0].message)
+        self.assertIn(item.id, events[0].message)
+        self.assertIn("PENDING: 1", events[0].message)
+
+    def test_push_ack_remote_queued_and_running_are_distinct(self):
+        job = self.runner.submit_job(RunOptions(notebook="train.ipynb", account_id="alice"))
+        pushed = self.runner.push_job(job.id)
+        self.assertEqual(pushed.status, JobStatus.SUBMITTED)
+        self.assertEqual(len(self.events("PUSHED")), 1)
+        self.assertEqual(self.events("RUNNING"), [])
+        self.assertIsNone(pushed.started_at)
+
+        self.kaggle.status[job.kernel_id] = "queued"
+        queued = self.runner.check_status(job.id)
+        self.assertEqual(queued.status, JobStatus.QUEUED)
+        self.assertEqual(len(self.events("KAGGLE_QUEUED")), 1)
+        self.assertEqual(self.events("RUNNING"), [])
+        self.assertIsNone(queued.started_at)
+
+        self.kaggle.status[job.kernel_id] = "running"
+        running = self.runner.check_status(job.id)
+        self.assertEqual(running.status, JobStatus.RUNNING)
+        self.assertIsNotNone(running.started_at)
+        self.assertEqual(len(self.events("RUNNING")), 1)
+
+        self.runner.check_status(job.id)
+        self.assertEqual(len(self.events("PUSHED")), 1)
+        self.assertEqual(len(self.events("KAGGLE_QUEUED")), 1)
+        self.assertEqual(len(self.events("RUNNING")), 1)
+        stored = self.runner.get_job(job.id)
+        self.assertEqual(
+            stored.notification_events,
+            ["PUSHED", "KAGGLE_QUEUED", "RUNNING"],
+        )
+
+    def test_bulk_queue_add_sends_one_summary(self):
+        items = [
+            self.queue.prepare(RunOptions(notebook="train.ipynb", account_id="alice")),
+            self.queue.prepare(RunOptions(notebook="prepare.ipynb", account_id="bob")),
+        ]
+        self.queue.add_many(items)
+        events = self.events("QUEUE_ADDED")
+        self.assertEqual(len(events), 1)
+        self.assertIn("2 notebook run(s)", events[0].message)
+        self.assertIn("PENDING: 2", events[0].message)
+
+
+    def test_queue_add_notification_always_includes_new_item_when_queue_is_long(self):
+        existing = [
+            self.queue.prepare(
+                RunOptions(notebook="train.ipynb", account_id="alice"),
+                priority=5,
+            )
+            for _ in range(12)
+        ]
+        self.queue.add_many(existing)
+        self.runner.notifier.reset_mock()
+
+        new_item = self.queue.add(
+            RunOptions(notebook="prepare.ipynb", account_id="bob"),
+            priority=-1,
+        )
+        event = self.events("QUEUE_ADDED")[0]
+        self.assertIn(new_item.id, event.message)
+        self.assertIn("prepare.ipynb", event.message)
+        self.assertIn("Position: 13", event.message)
+        self.assertIn("NEW", event.message)
+
+
 class TestDispatch(Phase2Base):
     def test_dispatches_by_priority_and_respects_session_limit(self):
         low = self.enqueue("prepare.ipynb", account="alice", priority=0)
@@ -139,7 +214,7 @@ class TestDispatch(Phase2Base):
         self.assertEqual(len(self.kaggle.pushes()), 1)
 
         job = self.runner.get_job(self.item(high.id).job_id)
-        self.assertEqual(job.status, JobStatus.RUNNING)
+        self.assertEqual(job.status, JobStatus.SUBMITTED)
         self.assertEqual(job.queue_item_id, high.id)
         self.assertTrue(job.auto_download)
 

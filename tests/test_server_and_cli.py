@@ -372,7 +372,7 @@ class TestHttpServerAndApi(unittest.TestCase):
 
             job = data["job"]
             job_id = job["id"]
-            self.assertEqual(job["status"], JobStatus.RUNNING)
+            self.assertEqual(job["status"], JobStatus.SUBMITTED)
 
             pushes = [
                 call for call in mock_push.call_args_list

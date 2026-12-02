@@ -358,8 +358,16 @@ class TestKaggleRunner(unittest.TestCase):
 
         # Push job
         pushed = self.runner.push_job(job.id)
-        self.assertEqual(pushed.status, JobStatus.RUNNING)
-        self.assertIsNotNone(pushed.started_at)
+        self.assertEqual(pushed.status, JobStatus.SUBMITTED)
+        self.assertIsNone(pushed.started_at)
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout='alice_test/nb-00-data-prep has status "KernelWorkerStatus.RUNNING"',
+            stderr="",
+        )
+        running = self.runner.check_status(job.id)
+        self.assertEqual(running.status, JobStatus.RUNNING)
+        self.assertIsNotNone(running.started_at)
 
     @patch("subprocess.run")
     def test_check_status_parsing(self, mock_run):

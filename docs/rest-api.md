@@ -222,7 +222,7 @@ limit); it never changes the account's status.
 | POST | `/api/notifications/telegram` | `{"bot_token", "chat_id"}` | Set the Telegram channel |
 | POST | `/api/notifications/webhook` | `{"url"}` | Set the webhook channel |
 | POST | `/api/notifications/command` | `{"run"}` | Set the shell-command channel (`403` unless the server is bound to loopback) |
-| POST | `/api/notifications/events` | `{"events": ["COMPLETE", ...]}` | Choose the events that notify |
+| POST | `/api/notifications/events` | `{"events": ["QUEUE_ADDED", "PUSHED", "KAGGLE_QUEUED", "RUNNING", ...]}` | Choose the events that notify |
 | POST | `/api/notifications/test` | | Send a test message; `{"success", "results"}` |
 | DELETE | `/api/notifications/:channel` | | Remove `telegram`, `webhook` or `command` |
 

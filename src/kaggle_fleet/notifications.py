@@ -35,17 +35,25 @@ from .models import utc_now_iso
 
 # Event types the notification system recognizes.
 NOTIFICATION_EVENTS = (
-    "COMPLETE", "DOWNLOADED", "ERROR", "CANCELLED", "QUEUE_EMPTY", "TOKEN_INVALID", "PIPELINE_DONE",
-    "QUOTA_DIGEST", "RUN_REPORT",
+    "QUEUE_ADDED", "PUSHED", "KAGGLE_QUEUED", "RUNNING",
+    "COMPLETE", "DOWNLOADED", "ERROR", "CANCELLED", "QUEUE_EMPTY", "TOKEN_INVALID",
+    "PIPELINE_DONE", "QUOTA_DIGEST", "RUN_REPORT",
 )
-DEFAULT_EVENTS = ["COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE", "TOKEN_INVALID", "QUOTA_DIGEST"]
+_LEGACY_DEFAULT_EVENTS = [
+    "COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE", "TOKEN_INVALID", "QUOTA_DIGEST",
+]
+DEFAULT_EVENTS = [
+    "QUEUE_ADDED", "PUSHED", "KAGGLE_QUEUED", "RUNNING",
+    "COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE", "TOKEN_INVALID", "QUOTA_DIGEST",
+]
 CHANNELS = ("telegram", "webhook", "command")
 
 _TELEGRAM_LIMIT = 4000          # Telegram rejects messages over 4096 characters
 _HTTP_TIMEOUT = 15
 _COMMAND_TIMEOUT = 120
 
-_ICONS = {"COMPLETE": "✅", "DOWNLOADED": "📥", "ERROR": "❌", "CANCELLED": "🚫",
+_ICONS = {"QUEUE_ADDED": "🕒", "PUSHED": "📤", "KAGGLE_QUEUED": "⏳", "RUNNING": "▶️",
+          "COMPLETE": "✅", "DOWNLOADED": "📥", "ERROR": "❌", "CANCELLED": "🚫",
           "QUEUE_EMPTY": "📭", "TOKEN_INVALID": "🔑", "PIPELINE_DONE": "🏁",
           "QUOTA_DIGEST": "📊", "RUN_REPORT": "📝"}
 
@@ -240,6 +248,12 @@ class Notifier:
     @property
     def enabled_events(self) -> list[str]:
         events = self._cfg.get("events")
+        if events == _LEGACY_DEFAULT_EVENTS:
+            # Upgrade only the old untouched default selection. Custom user
+            # selections remain exactly as configured.
+            self._cfg["events"] = list(DEFAULT_EVENTS)
+            self._save()
+            return list(DEFAULT_EVENTS)
         return list(events) if isinstance(events, list) else list(DEFAULT_EVENTS)
 
     def _secrets(self) -> tuple[str, ...]:

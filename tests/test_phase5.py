@@ -79,7 +79,7 @@ class StopBase(Phase2Base):
 class TestStopRun(StopBase):
     def test_stop_deletes_kernel_and_marks_cancelled(self):
         job = self.pushed_job()
-        self.assertEqual(job.status, JobStatus.RUNNING)
+        self.assertEqual(job.status, JobStatus.SUBMITTED)
         result = stop_run(self.runner, job.id)
         self.assertTrue(result["stopped"])
         self.assertEqual(self.deletes(), [["kernels", "delete", job.kernel_id, "-y"]])

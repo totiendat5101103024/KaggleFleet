@@ -378,14 +378,14 @@ from other accounts come through a dataset bridge (`"bridge": false` turns that 
 
 ## Notifications
 
-KaggleFleet can tell you when a run finishes or fails, through Telegram, a webhook (Slack, Discord or
+KaggleFleet can report queue and run lifecycle changes through Telegram, a webhook (Slack, Discord or
 anything that accepts JSON) or a local shell command:
 
 ```bash
 kfleet notify telegram --chat-id 123456789     # asks for the bot token without echoing it
 kfleet notify webhook https://hooks.slack.com/services/...
 kfleet notify command 'notify-send "KaggleFleet" "$KFLEET_MESSAGE"'
-kfleet notify events COMPLETE ERROR CANCELLED DOWNLOADED
+kfleet notify events QUEUE_ADDED PUSHED KAGGLE_QUEUED RUNNING COMPLETE ERROR CANCELLED DOWNLOADED
 kfleet notify test
 kfleet notify status                            # secrets are never shown
 ```
@@ -394,6 +394,15 @@ Settings are stored in `~/.kaggle_fleet/notifications.json` (mode `0600`). For T
 set `KAGGLE_FLEET_TELEGRAM_BOT_TOKEN` and `KAGGLE_FLEET_TELEGRAM_CHAT_ID`. Credentials that appear in
 error text are masked before a message is sent.
 
+The lifecycle events are:
+- `QUEUE_ADDED`: a notebook entered KaggleFleet Queue; the message includes the pending queue snapshot, position, account and queue counts.
+- `PUSHED`: Kaggle accepted the notebook push. This is an acknowledgement only; execution may not have started.
+- `KAGGLE_QUEUED`: a status poll confirmed that Kaggle is waiting to schedule the kernel.
+- `RUNNING`: a status poll confirmed that execution has started on Kaggle.
+- `COMPLETE`, `ERROR` and `CANCELLED`: the terminal state was observed.
+
+After a successful push, a job is recorded as `SUBMITTED`. It becomes `QUEUED` or `RUNNING` only when a
+Kaggle status check confirms that state. This avoids reporting a queued submission as already executing.
 Notifications are sent by the `kfleet` process that notices a change: `kfleet worker`, `kfleet serve`,
 `run push --watch` or `run status`. Run a worker to get them without watching. The worker also sends
 `QUEUE_EMPTY` once every queued run has been started and has finished, an `ERROR` when a queued run

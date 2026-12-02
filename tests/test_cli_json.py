@@ -90,7 +90,7 @@ class TestCliJson(unittest.TestCase):
                                   "--dataset", "alice/data", "--competition", "titanic")
         self.assertEqual(code, 0)
         self.assertTrue(data["success"])
-        self.assertEqual(data["job"]["status"], "RUNNING")
+        self.assertEqual(data["job"]["status"], "SUBMITTED")
         self.assertEqual(data["job"]["kernel_id"], "alice/nb-02-train-closed-end")
         self.assertEqual(data["job"]["competition_sources"], ["titanic"])
 

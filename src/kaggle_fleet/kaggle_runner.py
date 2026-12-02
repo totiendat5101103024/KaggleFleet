@@ -30,7 +30,7 @@ _PUSH_VERSION = re.compile(
     r"\bKernel version\s+(\d+)\s+successfully pushed\b", re.IGNORECASE
 )
 # Runs `stop_job` may end: the ones live on Kaggle.
-STOPPABLE = (JobStatus.QUEUED, JobStatus.RUNNING)
+STOPPABLE = (JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING)
 _LOG_TIME = re.compile(r'"time"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
 _QUOTA_NOTE = re.compile(r"(\d+(?:\.\d+)?)\s*h", re.IGNORECASE)
 # `kaggle kernels status` prints: <user>/<slug> has status "KernelWorkerStatus.RUNNING"
@@ -314,6 +314,32 @@ class KaggleRunner:
         except Exception:
             pass  # notifications must never break the main workflow
 
+    def _notify_once(self, event_type: str, job: JobRecord, message: str) -> None:
+        """Atomically claim a per-job event so concurrent pollers cannot duplicate it."""
+        if not self.notifier:
+            return
+        try:
+            claimed = False
+            with self._lock, self.storage.transaction():
+                doc = self.storage.load_jobs_strict()
+                for raw in doc["jobs"]:
+                    if raw.get("id") != job.id:
+                        continue
+                    sent = list(raw.get("notification_events") or [])
+                    if event_type in sent:
+                        job.notification_events = sent
+                        return
+                    sent.append(event_type)
+                    raw["notification_events"] = sent
+                    job.notification_events = sent
+                    self.storage.save_jobs(doc)
+                    claimed = True
+                    break
+            if claimed:
+                self._notify(event_type, job, message)
+        except Exception:
+            pass  # notifications must never break the main workflow
+
     def list_jobs(self, account_id: str | None = None, limit: int = 50) -> list[JobRecord]:
         """List past and current jobs for display, newest first.
 
@@ -348,11 +374,12 @@ class KaggleRunner:
 
         Kaggle's weekly quota resets at a fixed moment (see
         `config.quota_window`), so only time since the last reset counts.
-        A run's length is the execution time from its Kaggle logs when known
-        (`runtime_seconds`); otherwise it is push -> observed end, capped at
-        Kaggle's 12 h session limit, so a hub that was offline when a run
-        finished can no longer bill it for the whole gap. GPU and TPU quotas
-        are separate. Only jobs launched through KaggleFleet are counted.
+        A run's length uses Kaggle log runtime when known (`runtime_seconds`);
+        otherwise it uses the confirmed RUNNING -> observed-end interval, capped
+        at Kaggle's 12 h session limit. A run that finishes between polls can be
+        estimated from log runtime. SUBMITTED/QUEUED wait time is not billed as
+        execution time. GPU and TPU quotas are separate. Only jobs launched
+        through KaggleFleet are counted.
         """
         from datetime import datetime, timedelta, timezone
 
@@ -371,12 +398,16 @@ class KaggleRunner:
 
         for job in self.list_jobs_strict(limit=10_000):
             u = usage.setdefault(job.account_id, empty_usage())
-            if job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+            if job.status in (JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING):
                 u["active_jobs"] += 1
             kind = accelerator_kind(job)
             if kind is None:
                 continue
             start = parse(job.started_at)
+            if start is None and job.runtime_seconds is not None:
+                completed = parse(job.completed_at)
+                if completed is not None:
+                    start = completed - timedelta(seconds=max(0.0, float(job.runtime_seconds)))
             if start is None:
                 continue
             if job.runtime_seconds is not None:
@@ -418,11 +449,11 @@ class KaggleRunner:
         for job in jobs:
             # `kernels logs` returns the newest version's logs only, so a job
             # that was re-pushed under the same slug can't be measured.
-            if (job.runtime_seconds is not None or not job.started_at
+            if (job.runtime_seconds is not None or not (job.started_at or job.submitted_at)
                     or latest[job.kernel_id] != job.id
                     or accelerator_kind(job) is None
                     or job.status not in _FINISHED
-                    or (job.completed_at or job.started_at) < since.isoformat()):
+                    or (job.completed_at or job.started_at or job.submitted_at) < since.isoformat()):
                 continue
             if self._record_runtime(job):
                 self.save_job(job)
@@ -468,10 +499,11 @@ class KaggleRunner:
 
     def _superseded(self, job: JobRecord) -> bool:
         """True when a newer job pushed the same kernel (so Kaggle reports that one)."""
-        if not job.kernel_id or not job.started_at:
+        if not job.kernel_id or not (job.submitted_at or job.started_at):
             return False
         for j in self.storage.load_jobs_strict()["jobs"]:
-            if (j.get("kernel_id") == job.kernel_id and j.get("id") != job.id and j.get("started_at")
+            if (j.get("kernel_id") == job.kernel_id and j.get("id") != job.id
+                    and (j.get("submitted_at") or j.get("started_at"))
                     and (j.get("created_at") or "") > (job.created_at or "")):
                 return True
         return False
@@ -485,6 +517,11 @@ class KaggleRunner:
             for idx, item in enumerate(jobs_list):
                 if item.get("id") == job.id:
                     record = job.to_dict()
+                    record["notification_events"] = list(dict.fromkeys(
+                        list(item.get("notification_events") or [])
+                        + list(job.notification_events or [])
+                    ))
+                    job.notification_events = record["notification_events"]
                     if item.get("stopped_at") and not job.stopped_at:
                         # `run stop` deleted the kernel while this copy was being
                         # polled; a stale RUNNING must not bring the job back.
@@ -897,8 +934,10 @@ class KaggleRunner:
                 rejected = "kernel push error" in output.lower()
 
                 if proc.returncode == 0 and not rejected:
-                    job.status = JobStatus.RUNNING
-                    job.started_at = utc_now_iso()
+                    # Push acknowledgement is not proof that execution started.
+                    job.status = JobStatus.SUBMITTED
+                    job.submitted_at = utc_now_iso()
+                    job.started_at = None
                     job.exit_code = 0
                     job.error_message = None
                     job.status_uncertain = False
@@ -922,7 +961,7 @@ class KaggleRunner:
                     job.last_log_snippet = job.error_message
 
                     if notify_rejection:
-                        self._notify(
+                        self._notify_once(
                             "ERROR",
                             job,
                             f"Kaggle rejected the push: {job.error_message}",
@@ -955,6 +994,15 @@ class KaggleRunner:
                 job.last_log_snippet = job.error_message
 
             self.save_job(job)
+            if job.submission_phase == "acknowledged":
+                version = (f" Kaggle version {job.remote_version_after}."
+                           if job.remote_version_after else "")
+                self._notify_once(
+                    "PUSHED",
+                    job,
+                    f"Kaggle accepted the notebook push for {job.kernel_id}.{version} "
+                    "Waiting for Kaggle to schedule execution.",
+                )
             return job
 
     def _verify_controller_source_integrity(
@@ -1098,6 +1146,8 @@ class KaggleRunner:
                     job.completed_at = utc_now_iso()
             elif state in (JobStatus.RUNNING, JobStatus.QUEUED):
                 job.status = state
+                if state == JobStatus.RUNNING and not job.started_at:
+                    job.started_at = utc_now_iso()
             elif state == JobStatus.ERROR:
                 job.status = JobStatus.ERROR
                 job.error_message = output
@@ -1108,21 +1158,42 @@ class KaggleRunner:
                 if not job.completed_at:
                     job.completed_at = utc_now_iso()
 
-            # Notify on transitions only: `run status` may be polled many times,
-            # and a DOWNLOADED job that Kaggle reports "complete" is not news.
+            transitions: list[tuple[str, str]] = []
             if job.status != previous and previous != JobStatus.DOWNLOADED:
-                if job.status == JobStatus.COMPLETE:
-                    self._notify("COMPLETE", job,
-                                 f"Kernel {job.kernel_id} finished successfully.")
+                if job.status == JobStatus.QUEUED:
+                    transitions.append((
+                        "KAGGLE_QUEUED",
+                        f"Kaggle placed {job.kernel_id} in its execution queue.",
+                    ))
+                elif job.status == JobStatus.RUNNING:
+                    transitions.append((
+                        "RUNNING",
+                        f"Kernel {job.kernel_id} is now running on Kaggle.",
+                    ))
+                elif job.status == JobStatus.COMPLETE:
+                    transitions.append(("COMPLETE", f"Kernel {job.kernel_id} finished successfully."))
                 elif job.status == JobStatus.ERROR:
-                    self._notify("ERROR", job, f"Kernel {job.kernel_id} failed: {output[:500]}")
+                    transitions.append(("ERROR", f"Kernel {job.kernel_id} failed: {output[:500]}"))
                 elif job.status == JobStatus.CANCELLED:
-                    self._notify("CANCELLED", job, f"Kernel {job.kernel_id} was cancelled.")
+                    transitions.append(("CANCELLED", f"Kernel {job.kernel_id} was cancelled."))
 
             job.last_log_snippet = output
             if job.status in _FINISHED and job.runtime_seconds is None:
                 self._record_runtime(job)
             self.save_job(job)
+
+            # Recover a missed push acknowledgement event after a process restart.
+            if job.submission_phase == "acknowledged":
+                version = (f" Kaggle version {job.remote_version_after}."
+                           if job.remote_version_after else "")
+                self._notify_once(
+                    "PUSHED",
+                    job,
+                    f"Kaggle accepted the notebook push for {job.kernel_id}.{version} "
+                    "Waiting for Kaggle to schedule execution.",
+                )
+            for event_type, message in transitions:
+                self._notify_once(event_type, job, message)
 
         except Exception as e:
             job.last_log_snippet = f"Status check error: {e}"
@@ -1231,7 +1302,7 @@ class KaggleRunner:
                 "kernel deletion is not scoped to an exact Kaggle version."
             )
         if job.status not in STOPPABLE:
-            raise ValueError(f"Job {job.id} is {job.status}; only QUEUED or RUNNING runs can be "
+            raise ValueError(f"Job {job.id} is {job.status}; only SUBMITTED, QUEUED or RUNNING runs can be "
                              "stopped.")
         if self._superseded(job):
             raise ValueError(f"{job.kernel_id} was pushed again after job {job.id}, so the session "
@@ -1276,7 +1347,7 @@ class KaggleRunner:
             job.error_message = (f"Stopped with `kfleet run stop`: kernel {job.kernel_id} was "
                                  "deleted on Kaggle.")
             self.save_job(job)
-        self._notify("CANCELLED", job, f"Kernel {job.kernel_id} was stopped (kernel deleted).")
+        self._notify_once("CANCELLED", job, f"Kernel {job.kernel_id} was stopped (kernel deleted).")
         return {"stopped": True, "job": job.to_dict(), "kernel_deleted": job.kernel_id,
                 "saved_outputs": saved, "warnings": warnings}
 

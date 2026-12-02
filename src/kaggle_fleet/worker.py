@@ -4,9 +4,9 @@ Background worker for KaggleFleet: `kfleet worker`, and the same loop inside
 
 Every tick the worker:
 
-1. polls every job that is QUEUED or RUNNING on Kaggle (so a restart picks up
-   where the last process stopped), which also records run times and sends
-   notifications on status changes;
+1. polls every acknowledged SUBMITTED, QUEUED or RUNNING job on Kaggle (so a
+   restart picks up where the last process stopped), which also records run
+   times and sends notifications on status changes;
 2. downloads the outputs of finished jobs that asked for it (`auto_download`);
 3. pushes queued runs whose turn has come (see `scheduler.JobQueue`);
 4. runs the sign-in watchdog and quota digest when they are due
@@ -50,7 +50,7 @@ MAX_DOWNLOAD_ATTEMPTS = 3
 # may be gone, and a re-pushed slug would return a different run's files.
 DOWNLOAD_WINDOW = timedelta(days=7)
 
-_ACTIVE = (JobStatus.QUEUED, JobStatus.RUNNING)
+_ACTIVE = (JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING)
 
 
 class WorkerBusyError(RuntimeError):
@@ -272,9 +272,10 @@ class FleetWorker:
 
     def _reconcile(self, summary: dict[str, Any]) -> None:
         for job in self.runner.list_jobs(limit=100_000):
-            # A job without started_at was staged but never confirmed pushed; there is
-            # nothing on Kaggle to ask about (the queue's recover() settles those).
-            if job.status not in _ACTIVE or not job.started_at:
+            # Acknowledged submissions are pollable before Kaggle confirms actual start.
+            if job.status not in _ACTIVE:
+                continue
+            if not job.started_at and job.submission_phase != "acknowledged":
                 continue
             try:
                 updated = self.runner.check_status(job.id)

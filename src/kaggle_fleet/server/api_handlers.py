@@ -1180,7 +1180,7 @@ class ApiDispatcher:
                     d = j.to_dict()
                     # From the stored log snippet only; no Kaggle call.
                     d["progress"] = (parse_progress(j.last_log_snippet)
-                                     if j.status in (JobStatus.QUEUED, JobStatus.RUNNING) else None)
+                                     if j.status in (JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING) else None)
                     out.append(d)
                 return 200, {"jobs": out}
 
@@ -1207,7 +1207,7 @@ class ApiDispatcher:
                 return 404, {"error": f"Job '{job_id}' not found"}
 
             if (job.status != JobStatus.UNKNOWN and not job.status_uncertain
-                    and (refresh or job.status in [JobStatus.QUEUED, JobStatus.RUNNING])):
+                    and (refresh or job.status in [JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING])):
                 try:
                     job = self.runner.check_status(job_id)
                 except Exception:

@@ -175,7 +175,8 @@ class JobRecord:
     model_sources: list[str] = field(default_factory=list)
     status: str = JobStatus.SUBMITTED
     created_at: str = field(default_factory=utc_now_iso)
-    started_at: str | None = None
+    submitted_at: str | None = None  # Kaggle accepted the push
+    started_at: str | None = None    # Kaggle-confirmed execution start
     completed_at: str | None = None
     runtime_seconds: float | None = None   # execution time reported by Kaggle's logs
     output_dir: str | None = None
@@ -205,6 +206,7 @@ class JobRecord:
     confirmed_at: str | None = None
     last_checked_at: str | None = None
     status_uncertain: bool = False
+    notification_events: list[str] = field(default_factory=list)
     submission_phase: str | None = None
     push_invoked_at: str | None = None
     reservation_id: str | None = None
@@ -232,6 +234,7 @@ class JobRecord:
             model_sources=data.get("model_sources", []),
             status=data.get("status", JobStatus.SUBMITTED),
             created_at=data.get("created_at") or utc_now_iso(),
+            submitted_at=data.get("submitted_at"),
             started_at=data.get("started_at"),
             completed_at=data.get("completed_at"),
             runtime_seconds=data.get("runtime_seconds"),
@@ -262,6 +265,7 @@ class JobRecord:
             confirmed_at=data.get("confirmed_at"),
             last_checked_at=data.get("last_checked_at"),
             status_uncertain=bool(data.get("status_uncertain", False)),
+            notification_events=list(data.get("notification_events") or []),
             submission_phase=data.get("submission_phase"),
             push_invoked_at=data.get("push_invoked_at"),
             reservation_id=data.get("reservation_id"),

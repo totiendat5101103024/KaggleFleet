@@ -75,7 +75,7 @@ CHAIN_PARAM_KEYS = ("FLEET_CHAIN_INDEX", "FLEET_MAX_CHAINS", "FLEET_RESUME_DIR")
 
 _DONE = (JobStatus.COMPLETE, JobStatus.DOWNLOADED)
 _FAILED = (JobStatus.ERROR, JobStatus.CANCELLED)
-_ACTIVE = (JobStatus.QUEUED, JobStatus.RUNNING)
+_ACTIVE = (JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING)
 
 
 def _now() -> datetime:
@@ -314,10 +314,61 @@ class JobQueue:
             chain_stop_file=chain_stop_file,
         )
 
+    def _notify_added(self, items: list[QueueItem]) -> None:
+        """Send one concise notification after one or more queue items are persisted."""
+        notifier = self.runner.notifier
+        if not notifier or not items:
+            return
+        try:
+            from .notifications import NotificationEvent
+
+            ordered = self.list(include_finished=False)
+            positions = {item.id: index + 1 for index, item in enumerate(ordered)}
+            new_ids = {item.id for item in items}
+            newly_added = [item for item in ordered if item.id in new_ids]
+            existing = [item for item in ordered if item.id not in new_ids]
+            displayed = newly_added[:10]
+            displayed.extend(existing[:max(0, 10 - len(displayed))])
+            lines = [f"{len(items)} notebook run(s) added to KaggleFleet Queue."]
+            for item in displayed:
+                notebook = Path(item.options.get("notebook") or "notebook").name
+                account_ref = item.options.get("account_id")
+                if not account_ref:
+                    account_label = "active account"
+                elif str(account_ref).lower() in AUTO_ACCOUNT_VALUES:
+                    account_label = "auto-pick account"
+                else:
+                    account = self.runner.account_manager.get_account(str(account_ref))
+                    account_label = account.username if account else str(account_ref)
+                position = positions.get(item.id)
+                position_text = f" | Position: {position}" if position is not None else ""
+                marker = "NEW" if item.id in new_ids else item.state
+                lines.append(
+                    f"- {marker} | {notebook} | Account: {account_label} | "
+                    f"Priority: {item.priority} | Queue ID: {item.id}{position_text}"
+                )
+            hidden_new = max(0, len(newly_added) - 10)
+            hidden_total = max(0, len(ordered) - len(displayed))
+            hidden_existing = max(0, hidden_total - hidden_new)
+            if hidden_new:
+                lines.append(f"- ...and {hidden_new} newly added item(s)")
+            if hidden_existing:
+                lines.append(f"- ...and {hidden_existing} other pending item(s)")
+
+            counts = self.counts()
+            states = (QueueState.PENDING, QueueState.DISPATCHING, QueueState.DISPATCHED,
+                      QueueState.FAILED, QueueState.SKIPPED, QueueState.CANCELLED)
+            totals = ", ".join(f"{state}: {counts.get(state, 0)}" for state in states)
+            lines.extend(["", f"Queue totals — {totals}"])
+            notifier.send(NotificationEvent(event_type="QUEUE_ADDED", message="\n".join(lines)))
+        except Exception:
+            pass  # notifications must never interrupt a queue operation
+
     def add(self, options: RunOptions, **kwargs: Any) -> QueueItem:
         """Validate and queue a run (see `prepare` for the arguments)."""
         item = self.prepare(options, **kwargs)
         self._update(item)
+        self._notify_added([item])
         return item
 
     def add_many(self, items: list[QueueItem]) -> None:
@@ -328,6 +379,7 @@ class JobQueue:
             for item in items:
                 item.updated_at = now
             self._save_all(existing + items)
+        self._notify_added(items)
 
     def group_items(self, group: str) -> list[QueueItem]:
         return [i for i in self.list() if i.group == group]
@@ -379,6 +431,7 @@ class JobQueue:
                 chain_stop_file=chain_stop_file,
             )
             self._update(item)
+        self._notify_added([item])
         return item
 
     def cancel_chain_successors(self, job: JobRecord) -> list[str]:

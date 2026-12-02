@@ -452,7 +452,9 @@ def test_push_persists_invocation_marker_before_calling_kaggle(tmp_path, monkeyp
     assert observed["phase"] == "push_invoked"
     assert observed["invoked_at"]
     assert observed["timeout"] == 300
-    assert pushed.status == JobStatus.RUNNING
+    assert pushed.status == JobStatus.SUBMITTED
+    assert pushed.submitted_at
+    assert pushed.started_at is None
     assert pushed.submission_phase == "acknowledged"
     assert pushed.remote_version_after == "12"
     assert pushed.remote_version_source == "push_ack"
@@ -534,8 +536,8 @@ def test_same_job_cannot_be_pushed_twice(tmp_path, monkeypatch):
     first = runner.push_job(job.id)
     second = runner.push_job(job.id)
 
-    assert first.status == JobStatus.RUNNING
-    assert second.status == JobStatus.RUNNING
+    assert first.status == JobStatus.SUBMITTED
+    assert second.status == JobStatus.SUBMITTED
     assert len(calls) == 1
 
 
