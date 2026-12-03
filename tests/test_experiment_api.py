@@ -9,7 +9,7 @@ from pathlib import Path
 
 from kaggle_fleet.account_manager import AccountManager
 from kaggle_fleet.kaggle_runner import KaggleRunner
-from kaggle_fleet.models import JobStatus, OwnerType, SourceMode, utc_now_iso
+from kaggle_fleet.models import JobRecord, JobStatus, OwnerType, SourceMode, utc_now_iso
 from kaggle_fleet.notebook_manager import NotebookManager
 from kaggle_fleet.server.api_handlers import ApiDispatcher
 from kaggle_fleet.source_manager import SourceManager
@@ -359,6 +359,116 @@ class TestExperimentApi(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(remaining["confirmations"], [])
+
+    def test_api_dispatcher_injects_mcp_output_and_status_providers(self):
+        output_adapter = object()
+        status_provider = object()
+        api = ApiDispatcher(
+            account_manager=self.accounts,
+            notebook_manager=self.notebook_manager,
+            runner=self.runner,
+            storage=self.storage,
+            output_adapter=output_adapter,
+            status_provider=status_provider,
+        )
+        self.assertIs(api.output_manager.adapter, output_adapter)
+        self.assertIs(api.monitor.status_provider, status_provider)
+
+    def test_bulk_download_route_is_disabled(self):
+        status, payload = self.api.dispatch("POST", "/api/runs/job_1/download")
+        self.assertEqual(status, 410, payload)
+        self.assertTrue(payload["zip_only"])
+
+    def test_outputs_route_requires_exact_version_and_uses_injected_adapter(self):
+        job = JobRecord(
+            id="job_m22", account_id=self.account.id, username="api-test-user",
+            kernel_slug="api-test", kernel_id="api-test-user/api-test",
+            title="M22 test", notebook_path="", staging_path="",
+            status=JobStatus.COMPLETE, remote_version_after="7",
+            remote_version_source="push_ack",
+        )
+        self.runner.save_job(job)
+
+        class FakeOutputAdapter:
+            def __init__(inner_self):
+                inner_self.calls = []
+
+            def list_outputs(inner_self, selected_job, version):
+                inner_self.calls.append((selected_job.id, version))
+                from kaggle_fleet.output_manager import RemoteOutput
+                return [RemoteOutput("metrics.zip", 128)]
+
+            def download_output_zip(inner_self, selected_job, version, remote_name, destination):
+                import zipfile
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(destination, "w") as archive:
+                    archive.writestr("metrics.json", "{}")
+                return destination
+
+        adapter = FakeOutputAdapter()
+        self.api.output_manager.adapter = adapter
+        status, listing = self.api.dispatch("GET", f"/api/runs/{job.id}/outputs")
+        self.assertEqual(status, 200, listing)
+        self.assertEqual(listing["remote_version"], "7")
+        self.assertEqual(listing["zip_files"], ["metrics.zip"])
+        self.assertEqual(adapter.calls, [(job.id, "7")])
+
+    def test_monitor_route_uses_injected_status_provider(self):
+        job = JobRecord(
+            id="job_monitor", account_id=self.account.id, username="api-test-user",
+            kernel_slug="api-test", kernel_id="api-test-user/api-test",
+            title="Monitor test", notebook_path="", staging_path="",
+            status=JobStatus.RUNNING, remote_version_after="7",
+            remote_version_source="push_ack",
+        )
+        self.runner.save_job(job)
+
+        class FakeStatusProvider:
+            def check_status(inner_self, job_id):
+                selected = self.runner.get_job(job_id)
+                selected.status = JobStatus.COMPLETE
+                selected.status_uncertain = False
+                return selected
+
+        self.api.monitor.status_provider = FakeStatusProvider()
+        status, payload = self.api.dispatch("GET", f"/api/runs/{job.id}/monitor")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["snapshot"]["status"], JobStatus.COMPLETE)
+        self.assertTrue(payload["snapshot"]["version_pinned"])
+
+    def test_download_zip_route_uses_selected_adapter(self):
+        import zipfile
+        from kaggle_fleet.output_manager import RemoteOutput
+
+        job = JobRecord(
+            id="job_zip", account_id=self.account.id, username="api-test-user",
+            kernel_slug="api-test", kernel_id="api-test-user/api-test",
+            title="ZIP test", notebook_path="", staging_path="",
+            status=JobStatus.COMPLETE, remote_version_after="7",
+            remote_version_source="push_ack",
+        )
+        self.runner.save_job(job)
+
+        class FakeOutputAdapter:
+            def list_outputs(inner_self, selected_job, version):
+                return [RemoteOutput("metrics.zip", 128)]
+
+            def download_output_zip(inner_self, selected_job, version, remote_name, destination):
+                with zipfile.ZipFile(destination, "w") as archive:
+                    archive.writestr("metrics.json", "{}")
+                return destination
+
+        self.api.output_manager.adapter = FakeOutputAdapter()
+        destination = self.tmp / "zip-destination"
+        destination.mkdir()
+        status, payload = self.api.dispatch(
+            "POST",
+            f"/api/runs/{job.id}/download-zip",
+            body_data={"zip": "metrics.zip", "destination": str(destination), "version": "7"},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue((destination / "metrics.zip").is_file())
+        self.assertEqual(payload["record"]["remote_version"], "7")
 
     def test_legacy_direct_run_endpoint_remains_disabled(self):
         status, payload = self.api.dispatch(

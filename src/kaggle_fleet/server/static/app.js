@@ -13,6 +13,11 @@ const S = {
   notebooks: [],
   selectedNb: null,
   jobs: [],
+  jobsTotal: 0,
+  jobsCounts: {},
+  jobsPage: 0,
+  jobsPageSize: 25,
+  jobsStatus: "",
   logJobId: null,
   logSource: null,
   logText: "",
@@ -107,11 +112,21 @@ function resetLabel() {
 }
 
 function quotaHours(acc) {
+  const actual = acc.quota_actual && acc.quota_actual.resources
+    && acc.quota_actual.resources.GPU;
+  if (actual && Number.isFinite(actual.total_hours)) return actual.total_hours;
   const m = /(\d+(?:\.\d+)?)\s*h/i.exec(acc.quota_notes || "");
   return m ? parseFloat(m[1]) : 30;
 }
 
 function hoursLeft(acc) {
+  const actual = acc.quota_actual && acc.quota_actual.resources
+    && acc.quota_actual.resources.GPU;
+  if (actual && Number.isFinite(actual.remaining_hours)) {
+    return Math.max(0, actual.remaining_hours);
+  }
+  // Advisory fallback for launch hints only. The quota dashboard never
+  // presents this estimate as an actual Kaggle quota reading.
   return Math.max(0, quotaHours(acc) - ((acc.usage && acc.usage.gpu_hours) || 0));
 }
 
@@ -152,7 +167,7 @@ function switchTab(tab) {
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("hidden", p.id !== `tab-${tab}`));
   if (location.hash !== "#" + tab) history.replaceState(null, "", "#" + tab);
-  if (tab === "jobs") loadJobs();
+  if (tab === "jobs") loadJobs({ refreshStatuses: true });
   if (tab === "launch") renderAccountSelect();
   if (tab === "queue") loadQueue();
   if (tab === "settings") loadSettings();
@@ -196,7 +211,10 @@ async function loadAccounts() {
     const d = await api("/api/accounts");
     S.accounts = d.accounts || [];
     S.activeId = d.active_account_id;
-    S.quotaResetAt = d.quota_reset_at || null;
+    const actualReset = S.accounts
+      .map((a) => a.quota_actual?.resources?.GPU?.refresh_at)
+      .find(Boolean);
+    S.quotaResetAt = actualReset || d.quota_reset_at || null;
     renderAccounts();
     renderAccountSelect();
     renderJobsFilter();
@@ -207,17 +225,40 @@ async function loadAccounts() {
 
 function renderAccounts() {
   const accs = S.accounts;
-  const used = accs.reduce((t, a) => t + ((a.usage && a.usage.gpu_hours) || 0), 0);
-  const total = accs.reduce((t, a) => t + quotaHours(a), 0);
-  const running = accs.reduce((t, a) => t + ((a.usage && a.usage.active_jobs) || 0), 0);
+  const gpuRows = accs
+    .map((a) => a.quota_actual?.resources?.GPU)
+    .filter((q) => q && Number.isFinite(q.used_hours)
+      && Number.isFinite(q.remaining_hours) && Number.isFinite(q.total_hours));
+
+  const used = gpuRows.reduce((sum, q) => sum + q.used_hours, 0);
+  const left = gpuRows.reduce((sum, q) => sum + q.remaining_hours, 0);
+  const total = gpuRows.reduce((sum, q) => sum + q.total_hours, 0);
+  const running = accs.reduce(
+    (sum, a) => sum + ((a.usage && a.usage.active_jobs) || 0), 0
+  );
   const valid = accs.filter((a) => a.status === "valid").length;
+  const staleCount = accs.filter(
+    (a) => a.quota_actual?.status === "stale"
+  ).length;
+  const unavailableCount = accs.filter(
+    (a) => !a.quota_actual?.resources?.GPU
+  ).length;
 
   $("stat-accounts").textContent = accs.length;
-  $("stat-accounts-note").textContent = accs.length ? `${valid} verified` : "add one to start";
-  $("stat-used").textContent = used.toFixed(1) + " h";
-  $("stat-left").textContent = Math.max(0, total - used).toFixed(1) + " h";
-  $("stat-left-note").textContent = `of ${total.toFixed(0)} h weekly`;
-  $("stat-used-note").textContent = resetLabel() || "tracked by KaggleFleet";
+  $("stat-accounts-note").textContent = accs.length
+    ? `${valid} verified` : "add one to start";
+  $("stat-used").textContent = gpuRows.length ? used.toFixed(1) + " h" : "—";
+  $("stat-left").textContent = gpuRows.length ? left.toFixed(1) + " h" : "—";
+  $("stat-left-note").textContent = gpuRows.length
+    ? `of ${total.toFixed(1)} h · ${gpuRows.length}/${accs.length} accounts`
+    : "Kaggle quota unavailable";
+
+  const quotaNotes = [];
+  if (resetLabel()) quotaNotes.push(resetLabel());
+  if (staleCount) quotaNotes.push(`${staleCount} stale`);
+  if (unavailableCount) quotaNotes.push(`${unavailableCount} unavailable`);
+  $("stat-used-note").textContent = quotaNotes.join(" · ")
+    || (gpuRows.length ? "Live Kaggle quota" : "No quota data");
   $("stat-running").textContent = running;
 
   const grid = $("accounts-grid");
@@ -236,13 +277,22 @@ function renderAccounts() {
 
   grid.innerHTML = accs.map((a) => {
     const active = a.id === S.activeId;
-    const usedH = (a.usage && a.usage.gpu_hours) || 0;
-    const quota = quotaHours(a);
-    const pct = Math.min(100, (usedH / quota) * 100);
+    const quotaActual = a.quota_actual || {};
+    const gpu = quotaActual.resources?.GPU;
+    const tpu = quotaActual.resources?.TPU;
+    const usedH = gpu ? gpu.used_hours : null;
+    const totalH = gpu ? gpu.total_hours : null;
+    const leftH = gpu ? gpu.remaining_hours : null;
+    const pct = gpu && totalH > 0
+      ? Math.min(100, (usedH / totalH) * 100) : 0;
     const meterCls = pct >= 90 ? "bad" : pct >= 70 ? "warn" : "";
     const st = a.status || "untested";
     const stCls = st === "valid" ? "ok" : st === "invalid" ? "bad" : "";
     const jobs = (a.usage && a.usage.active_jobs) || 0;
+    const quotaStatus = quotaActual.status || "unavailable";
+    const quotaCls = quotaStatus === "fresh" ? "ok"
+      : quotaStatus === "stale" ? "warn" : "bad";
+
     return `
       <article class="card acct ${active ? "is-active" : ""}">
         <div class="acct-head">
@@ -254,22 +304,41 @@ function renderAccounts() {
           <div class="acct-badges">
             <span class="badge ${stCls}">${esc(st)}</span>
             ${active ? '<span class="badge info">active</span>' : ""}
+            <span class="badge ${quotaCls}">quota ${esc(quotaStatus)}</span>
           </div>
         </div>
 
         <div>
-          <div class="meter-row"><span class="muted">GPU · this week</span><strong>${usedH.toFixed(1)} / ${quota} h</strong></div>
-          <div class="meter ${meterCls}"><span style="width:${pct.toFixed(1)}%"></span></div>
+          <div class="meter-row">
+            <span class="muted">GPU · Kaggle weekly quota</span>
+            <strong>${gpu
+              ? `${usedH.toFixed(1)} / ${totalH.toFixed(1)} h · ${leftH.toFixed(1)} left`
+              : "Unavailable"}</strong>
+          </div>
+          <div class="meter ${meterCls}">
+            <span style="width:${pct.toFixed(1)}%"></span>
+          </div>
         </div>
 
         <dl class="meta">
-          <dt>Sign-in</dt><dd>${a.auth_type === "oauth_token" ? "Browser (OAuth)" : "API key"}</dd>
+          <dt>GPU remaining</dt>
+          <dd>${gpu ? `${leftH.toFixed(2)} / ${totalH.toFixed(2)} h` : "—"}</dd>
+          <dt>GPU reset</dt>
+          <dd>${gpu ? esc(fmtTime(gpu.refresh_at)) : "—"}</dd>
+          <dt>TPU used / left</dt>
+          <dd>${tpu
+            ? `${tpu.used_hours.toFixed(2)} / ${tpu.remaining_hours.toFixed(2)} h`
+            : "—"}</dd>
+          <dt>Quota fetched</dt>
+          <dd>${esc(fmtTime(quotaActual.fetched_at))}</dd>
           <dt>Running jobs</dt><dd>${jobs}</dd>
-          <dt>Last checked</dt><dd>${esc(fmtTime(a.last_used_at))}</dd>
+          <dt>Sign-in</dt><dd>${a.auth_type === "oauth_token" ? "Browser (OAuth)" : "API key"}</dd>
+          ${quotaActual.error ? `<dt>Quota note</dt><dd title="${esc(quotaActual.error)}">${esc(quotaActual.error)}</dd>` : ""}
           ${a.notes ? `<dt>Notes</dt><dd title="${esc(a.notes)}">${esc(a.notes)}</dd>` : ""}
         </dl>
 
         <div class="acct-foot">
+          <button class="btn btn-sm" data-acc="quota-refresh" data-id="${esc(a.id)}">${icon("refresh")}Refresh quota</button>
           ${active ? "" : `<button class="btn btn-sm" data-acc="switch" data-id="${esc(a.id)}">${icon("star")}Make active</button>`}
           <button class="btn btn-sm" data-acc="test" data-id="${esc(a.id)}">${icon("check")}Test</button>
           <button class="btn btn-sm" data-acc="launch" data-id="${esc(a.id)}">${icon("rocket")}Launch</button>
@@ -295,7 +364,11 @@ async function accountAction(action, id, btn) {
     if (!confirm(`Remove @${acc.username} from KaggleFleet?\n\nThis deletes its stored sign-in on this machine only; the Kaggle account itself is not affected.`)) return;
   }
   const old = btn ? btn.innerHTML : "";
-  if (btn) { btn.disabled = true; if (action === "test") btn.textContent = "Testing…"; }
+  if (btn) {
+    btn.disabled = true;
+    if (action === "test") btn.textContent = "Testing…";
+    if (action === "quota-refresh") btn.textContent = "Refreshing…";
+  }
   try {
     if (action === "switch") {
       await api(`/api/accounts/${encodeURIComponent(id)}/switch`, { method: "POST" });
@@ -303,6 +376,18 @@ async function accountAction(action, id, btn) {
     } else if (action === "test") {
       const d = await api(`/api/accounts/${encodeURIComponent(id)}/test`, { method: "POST" });
       toast(d.message, d.valid ? "success" : "error");
+    } else if (action === "quota-refresh") {
+      const d = await api(
+        `/api/accounts/${encodeURIComponent(id)}/quota/refresh`,
+        { method: "POST" },
+      );
+      const q = d.quota_actual || {};
+      toast(
+        q.status === "fresh"
+          ? `Kaggle quota refreshed for @${acc.username}`
+          : (q.error || `Quota status: ${q.status || "unavailable"}`),
+        q.status === "fresh" ? "success" : q.status === "stale" ? "info" : "error",
+      );
     } else if (action === "delete") {
       await api(`/api/accounts/${encodeURIComponent(id)}`, { method: "DELETE" });
       toast(`Removed @${acc.username}`, "info");
@@ -480,44 +565,89 @@ async function loadNotebooks() {
     const d = await api("/api/notebooks");
     S.notebooks = d.notebooks || [];
     $("nb-dir").textContent = d.directory || "";
+    if ($("nb-dir-input") && document.activeElement !== $("nb-dir-input")) {
+      $("nb-dir-input").value = d.directory || "";
+    }
+    if (S.selectedNb && !S.notebooks.some((n) => n.path === S.selectedNb)) S.selectedNb = null;
     renderNotebooks();
   } catch (e) {
     toast("Could not load notebooks: " + e.message, "error");
   }
 }
 
+async function setNotebooksDirectory() {
+  const input = $("nb-dir-input");
+  const path = input ? input.value.trim() : "";
+  if (!path) return toast("Enter an absolute notebook folder path", "error");
+  const button = document.querySelector('[data-action="set-notebooks-dir"]');
+  if (button) button.disabled = true;
+  try {
+    const d = await api("/api/notebooks/directory", { method: "POST", body: { path } });
+    S.notebooks = d.notebooks || [];
+    S.selectedNb = null;
+    $("nb-dir").textContent = d.directory || path;
+    input.value = d.directory || path;
+    renderNotebooks();
+    toast(`Notebook folder updated: ${d.count ?? S.notebooks.length} found`, "success");
+  } catch (e) {
+    toast("Could not change notebook folder: " + e.message, "error");
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 function renderNotebooks() {
   const sel = $("f-notebook");
   sel.innerHTML = `<option value="" disabled ${S.selectedNb ? "" : "selected"}>Choose a notebook…</option>` +
-    S.notebooks.map((n) => `<option value="${esc(n.name)}" ${S.selectedNb === n.name ? "selected" : ""}>${esc(n.name)}</option>`).join("");
+    S.notebooks.map((n) => {
+      const key = n.path || n.name;
+      const label = n.relative_path || n.name;
+      return `<option value="${esc(key)}" ${S.selectedNb === key ? "selected" : ""}>${esc(label)}</option>`;
+    }).join("");
 
   const list = $("notebooks-list");
   if (!S.notebooks.length) {
     list.innerHTML = `<div class="card empty"><h3>No notebooks found</h3><p>Add .ipynb files to the notebooks folder and rescan.</p></div>`;
     return;
   }
-  list.innerHTML = S.notebooks.map((n) => {
+
+  const query = ($("nb-search")?.value || "").trim().toLocaleLowerCase();
+  const visibleNotebooks = query
+    ? S.notebooks.filter((n) =>
+        [n.title, n.name, n.relative_path, n.path].some((value) =>
+          String(value || "").toLocaleLowerCase().includes(query)
+        )
+      )
+    : S.notebooks;
+
+  if (!visibleNotebooks.length) {
+    list.innerHTML = `<div class="card empty"><h3>No matching notebooks</h3><p>Try another title or file name.</p></div>`;
+    return;
+  }
+
+  list.innerHTML = visibleNotebooks.map((n) => {
     const num = (/^(\d+)/.exec(n.name) || [, "nb"])[1];
     return `
-      <button type="button" class="card nb ${S.selectedNb === n.name ? "selected" : ""}" data-nb="${esc(n.name)}">
+      <button type="button" class="card nb ${S.selectedNb === (n.path || n.name) ? "selected" : ""}" data-nb="${esc(n.path || n.name)}">
         <span class="nb-num">${esc(num)}</span>
         <span class="nb-body">
           <span class="nb-title">${esc(n.title)}</span>
-          <span class="nb-sub mono">${esc(n.name)} · ${n.code_cells} code cells · ${(n.file_size_bytes / 1024).toFixed(0)} KB</span>
+          <span class="nb-sub mono">${esc(n.relative_path || n.name)} · ${n.code_cells} code cells · ${(n.file_size_bytes / 1024).toFixed(0)} KB</span>
         </span>
       </button>`;
   }).join("");
 }
 
-function selectNotebook(name) {
-  const nb = S.notebooks.find((n) => n.name === name);
+function selectNotebook(path) {
+  const nb = S.notebooks.find((n) => (n.path || n.name) === path || n.name === path);
   if (!nb) return;
-  S.selectedNb = name;
-  $("f-notebook").value = name;
+  const key = nb.path || nb.name;
+  S.selectedNb = key;
+  $("f-notebook").value = key;
   $("f-title").value = nb.title;
   $("f-slug").value = nb.slug;
   $("launch-heading").textContent = nb.title;
-  document.querySelectorAll(".nb").forEach((el) => el.classList.toggle("selected", el.dataset.nb === name));
+  document.querySelectorAll(".nb").forEach((el) => el.classList.toggle("selected", el.dataset.nb === key));
 }
 
 // Preview of the server's `--account auto` choice (the server makes the real
@@ -957,8 +1087,12 @@ async function submitEdit(ev) {
 
 // ----------------------------------------------------------------- settings
 const EVENT_HELP = {
-  QUEUE_ADDED: "notebook added to KaggleFleet Queue", PUSHED: "Kaggle accepted the notebook push",
-  KAGGLE_QUEUED: "Kaggle placed the notebook in its execution queue", RUNNING: "notebook execution started on Kaggle",
+  QUEUE_ADDED: "notebook added to KaggleFleet Queue",
+  PUSHED: "Kaggle accepted the notebook push",
+  SUBMISSION_UNKNOWN: "Kaggle could not confirm whether the push was accepted; inspect before retrying",
+  EXTERNAL_RUN_DETECTED: "notebook run detected from a linked account on Kaggle.com",
+  KAGGLE_QUEUED: "Kaggle placed the notebook in its execution queue",
+  RUNNING: "notebook execution started on Kaggle",
   COMPLETE: "run finished", DOWNLOADED: "outputs downloaded", ERROR: "run failed", CANCELLED: "run cancelled",
   QUEUE_EMPTY: "queue drained", TOKEN_INVALID: "sign-in stopped working", PIPELINE_DONE: "pipeline finished",
   QUOTA_DIGEST: "weekly unused-quota digest", RUN_REPORT: "run summary after download",
@@ -1163,26 +1297,91 @@ function renderJobsFilter() {
   sel.value = prev;
 }
 
-async function loadJobs() {
+function jobsQueryUrl() {
+  const params = new URLSearchParams({
+    limit: String(S.jobsPageSize),
+    offset: String(S.jobsPage * S.jobsPageSize),
+  });
+  const account = $("jobs-filter").value;
+  const search = $("jobs-search").value.trim();
+  if (account) params.set("account", account);
+  if (search) params.set("q", search);
+  if (S.jobsStatus) params.set("status", S.jobsStatus);
+  return "/api/runs?" + params.toString();
+}
+
+async function loadJobs({ refreshStatuses = false } = {}) {
   try {
-    const filter = $("jobs-filter").value;
-    const d = await api("/api/runs?limit=100" + (filter ? "&account=" + encodeURIComponent(filter) : ""));
+    const url = jobsQueryUrl();
+    let d = await api(url);
+    S.jobsTotal = Number.isFinite(d.total) ? d.total : (d.jobs || []).length;
+    S.jobsCounts = d.counts || {};
+
+    // A changed filter may make the selected page fall beyond the final page.
+    if (S.jobsPage > 0 && !(d.jobs || []).length && S.jobsTotal > 0) {
+      S.jobsPage = Math.max(0, Math.ceil(S.jobsTotal / S.jobsPageSize) - 1);
+      return loadJobs({ refreshStatuses });
+    }
+
     S.jobs = d.jobs || [];
     renderJobs();
+
+    if (refreshStatuses) {
+      const checked = await refreshLiveStatuses({ reload: false });
+      if (checked > 0) {
+        d = await api(jobsQueryUrl());
+        S.jobsTotal = Number.isFinite(d.total) ? d.total : (d.jobs || []).length;
+        S.jobsCounts = d.counts || {};
+        S.jobs = d.jobs || [];
+        renderJobs();
+        loadAccounts();
+      }
+    }
   } catch (e) {
     console.error(e);
   }
 }
 
-function renderJobs() {
-  const active = S.jobs.filter((j) => ACTIVE_STATES.includes(j.status)).length;
-  const count = $("active-jobs-count");
-  count.textContent = active;
-  count.classList.toggle("hidden", !active);
+function renderJobsPager() {
+  const counts = S.jobsCounts || {};
+  const sum = (statuses) => statuses.reduce((total, status) => total + (counts[status] || 0), 0);
+  const all = Object.values(counts).reduce((total, count) => total + count, 0);
+  const groups = {
+    all,
+    active: sum(ACTIVE_STATES),
+    succeeded: sum(["COMPLETE", "DOWNLOADED"]),
+    ERROR: sum(["ERROR"]),
+    CANCELLED: sum(["CANCELLED"]),
+  };
+  document.querySelectorAll("#jobs-status [data-count]").forEach((element) => {
+    element.textContent = groups[element.dataset.count] || 0;
+  });
 
+  const activeCount = groups.active;
+  const activeBadge = $("active-jobs-count");
+  activeBadge.textContent = activeCount;
+  activeBadge.classList.toggle("hidden", !activeCount);
+
+  const pages = Math.max(1, Math.ceil(S.jobsTotal / S.jobsPageSize));
+  const start = S.jobsTotal ? S.jobsPage * S.jobsPageSize + 1 : 0;
+  const end = S.jobsPage * S.jobsPageSize + S.jobs.length;
+  $("jobs-range").textContent = S.jobsTotal
+    ? `${start}–${end} of ${S.jobsTotal} · page ${S.jobsPage + 1}/${pages}`
+    : "0 jobs";
+  $("jobs-prev").disabled = S.jobsPage <= 0;
+  $("jobs-next").disabled = S.jobsPage + 1 >= pages;
+}
+
+function renderJobs() {
+  renderJobsPager();
   const body = $("jobs-body");
   if (!S.jobs.length) {
-    body.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:40px" class="muted">No jobs yet. Launch a notebook to see it here.</td></tr>`;
+    const filtered = Boolean(
+      S.jobsStatus || $("jobs-search").value.trim() || $("jobs-filter").value
+    );
+    body.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:40px" class="muted">${
+      filtered ? "No jobs match these filters." : "No jobs yet. Launch a notebook to see it here."
+    }</td></tr>`;
     return;
   }
   body.innerHTML = S.jobs.map((j) => {
@@ -1196,6 +1395,7 @@ function renderJobs() {
           <span class="small faint">${esc([progressLabel(p), ...Object.entries(p.metrics || {}).slice(0, 2).map(([k, v]) => `${k}=${fmtNum(v)}`)].filter(Boolean).join(" · "))}</span>
         </div>` : "";
     const operatorPinned = j.remote_version_source === "operator_attestation";
+    const externalRun = j.run_origin === "external";
     const unresolved = j.status === "UNKNOWN" || Boolean(j.status_uncertain);
     const canReconcile = Boolean(j.reservation_id) && (unresolved || (operatorPinned && live));
     const versionLabel = j.remote_version_after
@@ -1204,8 +1404,8 @@ function renderJobs() {
     const latestOnlyBlocked = operatorPinned || unresolved;
     return `
       <tr>
-        <td>${statusBadge(j.status)}${operatorPinned ? '<div class="small faint">manual version attestation</div>' : ""}${prog}</td>
-        <td><div style="font-weight:600">${esc(j.title || j.kernel_slug)}</div><div class="kid mono small faint" title="${esc(j.kernel_id)}">${esc(j.kernel_id)}</div>${versionLabel}</td>
+        <td>${statusBadge(j.status)}${externalRun ? '<div class="small faint">External · Kaggle.com</div>' : ""}${operatorPinned ? '<div class="small faint">manual version attestation</div>' : ""}${prog}</td>
+        <td><div style="font-weight:600">${esc(j.title || j.kernel_slug)}</div><div class="kid mono small faint" title="${esc(j.kernel_id)}">${esc(j.kernel_id)}</div>${externalRun ? '<div class="small faint">Started outside KaggleFleet</div>' : ""}${versionLabel}</td>
         <td class="mono small">@${esc(j.username)}</td>
         <td class="small">${esc(j.accelerator === "None" ? "CPU" : j.accelerator.replace("NvidiaTesla", ""))}</td>
         <td class="num small">${esc(fmtTime(j.started_at || j.created_at))}</td>
@@ -1218,7 +1418,7 @@ function renderJobs() {
             <button class="btn btn-sm btn-ghost" data-job="download" data-id="${esc(j.id)}" title="Download outputs" ${done && !latestOnlyBlocked ? "" : "disabled"}>${icon("download")}</button>
             <button class="btn btn-sm btn-ghost" data-job="files" data-id="${esc(j.id)}" title="Browse downloaded outputs" ${j.output_dir ? "" : "disabled"}>${icon("folder")}</button>
             ${canReconcile ? `<button class="btn btn-sm btn-primary" data-job="reconcile" data-id="${esc(j.id)}">${operatorPinned ? "Update verified status" : "Reconcile"}</button>` : ""}
-            ${["SUBMITTED", "QUEUED", "RUNNING"].includes(j.status) && !latestOnlyBlocked ? `<button class="btn btn-sm btn-ghost btn-danger" data-job="stop" data-id="${esc(j.id)}" title="Stop this run (deletes the kernel on Kaggle)">${icon("stop")}</button>` : ""}
+            ${["SUBMITTED", "QUEUED", "RUNNING"].includes(j.status) && !latestOnlyBlocked && !externalRun ? `<button class="btn btn-sm btn-ghost btn-danger" data-job="stop" data-id="${esc(j.id)}" title="Stop this run (deletes the kernel on Kaggle)">${icon("stop")}</button>` : ""}
           </span>
         </td>
       </tr>`;
@@ -1327,15 +1527,44 @@ async function jobAction(action, id, btn) {
 
 // Kaggle status is only fetched for jobs still in flight, and less often than
 // the local list, to stay well clear of API rate limits.
-async function refreshLiveStatuses() {
-  const live = S.jobs.filter((j) =>
-    ACTIVE_STATES.includes(j.status)
-    && j.status !== "UNKNOWN"
-    && !j.status_uncertain
-    && j.remote_version_source !== "operator_attestation"
-  ).slice(0, 6);
-  await Promise.all(live.map((j) => api(`/api/runs/${encodeURIComponent(j.id)}`).catch(() => null)));
-  if (live.length) { loadJobs(); loadAccounts(); }
+async function refreshLiveStatuses({ reload = true } = {}) {
+  const params = new URLSearchParams({
+    limit: "6",
+    status: ACTIVE_STATES.filter((status) => status !== "UNKNOWN").join(","),
+  });
+  const account = $("jobs-filter").value;
+  const search = $("jobs-search").value.trim();
+  if (account) params.set("account", account);
+  if (search) params.set("q", search);
+
+  let live;
+  try {
+    const data = await api(`/api/runs?${params.toString()}`);
+    live = (data.jobs || []).filter((job) =>
+      ACTIVE_STATES.includes(job.status)
+      && job.status !== "UNKNOWN"
+      && !job.status_uncertain
+      && job.remote_version_source !== "operator_attestation"
+    );
+  } catch (e) {
+    // Preserve the legacy fallback if an older server does not expose filters.
+    live = S.jobs.filter((job) =>
+      ACTIVE_STATES.includes(job.status)
+      && job.status !== "UNKNOWN"
+      && !job.status_uncertain
+      && job.remote_version_source !== "operator_attestation"
+    ).slice(0, 6);
+  }
+
+  await Promise.all(
+    live.map((job) => api(`/api/runs/${encodeURIComponent(job.id)}`).catch(() => null))
+  );
+
+  if (live.length && reload) {
+    loadJobs();
+    loadAccounts();
+  }
+  return live.length;
 }
 
 function jobById(id) { return S.jobs.find((j) => j.id === id); }
@@ -1348,7 +1577,11 @@ async function openLogs(id) {
   $("log-content").textContent = "Fetching logs from Kaggle…";
   renderProgress(null);
   openModal("logs-modal");
-  if (job && ACTIVE_STATES.includes(job.status) && $("log-follow").checked && window.EventSource) {
+  // External runs can use Kaggle's --follow stream too; the server guards
+  // every stream against a newer lastRunTime before forwarding log chunks.
+  $("log-follow").disabled = false;
+  if (job && ACTIVE_STATES.includes(job.status)
+      && $("log-follow").checked && window.EventSource) {
     startLogStream(id);
   } else {
     await refreshLogs();
@@ -1435,8 +1668,12 @@ function toggleLive() {
   const id = S.logJobId;
   if (!id) return;
   const job = jobById(id);
-  if ($("log-follow").checked && job && ACTIVE_STATES.includes(job.status) && window.EventSource) startLogStream(id);
-  else { stopLogStream(); $("log-time").textContent = "Live view off"; }
+  if ($("log-follow").checked && job && ACTIVE_STATES.includes(job.status) && window.EventSource) {
+    startLogStream(id);
+  } else {
+    stopLogStream();
+    $("log-time").textContent = "Live view off";
+  }
 }
 
 // ------------------------------------------------------------ artifact browser
@@ -1681,7 +1918,7 @@ function refreshAll() {
   loadStatus();
   loadAccounts();
   loadNotebooks();
-  loadJobs();
+  loadJobs({ refreshStatuses: S.tab === "jobs" });
 }
 
 document.addEventListener("click", (ev) => {
@@ -1709,7 +1946,8 @@ document.addEventListener("click", (ev) => {
   switch (t.dataset.action) {
     case "import": return importCredentials();
     case "rescan": return loadNotebooks();
-    case "reload-jobs": return loadJobs();
+    case "set-notebooks-dir": return setNotebooksDirectory();
+    case "reload-jobs": return loadJobs({ refreshStatuses: true });
     case "reload-queue": return loadQueue();
     case "watchdog-check": return watchdogCheck(t).then(() => S.tab === "settings" && loadSettings());
     case "clear-queue": return clearQueue();
@@ -1744,7 +1982,43 @@ document.addEventListener("DOMContentLoaded", () => {
   $("f-account").addEventListener("change", updateAccountHint);
   $("f-accel").addEventListener("change", (e) =>
     $("p100-note").classList.toggle("hidden", e.target.value !== "NvidiaTeslaP100"));
-  $("jobs-filter").addEventListener("change", loadJobs);
+  $("jobs-filter").addEventListener("change", () => {
+    S.jobsPage = 0;
+    loadJobs({ refreshStatuses: true });
+  });
+  $("jobs-page-size").addEventListener("change", () => {
+    S.jobsPageSize = Math.max(1, Number($("jobs-page-size").value) || 25);
+    S.jobsPage = 0;
+    loadJobs();
+  });
+  $("jobs-search").addEventListener("input", () => {
+    clearTimeout(S.timers.jobsSearch);
+    S.timers.jobsSearch = setTimeout(() => {
+      S.jobsPage = 0;
+      loadJobs();
+    }, 250);
+  });
+  $("jobs-status").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-status]");
+    if (!button) return;
+    S.jobsStatus = button.dataset.status || "";
+    S.jobsPage = 0;
+    $("jobs-status").querySelectorAll("button[data-status]").forEach((item) => {
+      const selected = item === button;
+      item.classList.toggle("active", selected);
+      item.setAttribute("aria-pressed", selected ? "true" : "false");
+    });
+    loadJobs();
+  });
+  $("jobs-prev").addEventListener("click", () => {
+    S.jobsPage = Math.max(0, S.jobsPage - 1);
+    loadJobs();
+  });
+  $("jobs-next").addEventListener("click", () => {
+    S.jobsPage += 1;
+    loadJobs();
+  });
+  $("nb-search").addEventListener("input", renderNotebooks);
   $("queue-all").addEventListener("change", loadQueue);
   $("edit-form").addEventListener("submit", submitEdit);
   $("watchdog-form").addEventListener("submit", saveWatchdog);

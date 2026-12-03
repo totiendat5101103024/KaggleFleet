@@ -175,8 +175,8 @@ class JobRecord:
     model_sources: list[str] = field(default_factory=list)
     status: str = JobStatus.SUBMITTED
     created_at: str = field(default_factory=utc_now_iso)
-    submitted_at: str | None = None  # Kaggle accepted the push
-    started_at: str | None = None    # Kaggle-confirmed execution start
+    submitted_at: str | None = None
+    started_at: str | None = None
     completed_at: str | None = None
     runtime_seconds: float | None = None   # execution time reported by Kaggle's logs
     output_dir: str | None = None
@@ -210,6 +210,10 @@ class JobRecord:
     submission_phase: str | None = None
     push_invoked_at: str | None = None
     reservation_id: str | None = None
+    # `kagglefleet` runs originate in this app; `external` runs were launched on Kaggle.
+    run_origin: str = "kagglefleet"
+    # Normalized Kaggle lastRunTime used to bind external status/log/output reads.
+    external_run_key: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -269,6 +273,8 @@ class JobRecord:
             submission_phase=data.get("submission_phase"),
             push_invoked_at=data.get("push_invoked_at"),
             reservation_id=data.get("reservation_id"),
+            run_origin=data.get("run_origin", "kagglefleet"),
+            external_run_key=data.get("external_run_key"),
         )
 
 

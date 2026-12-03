@@ -191,7 +191,7 @@ class TestSweeps(Phase3Base):
         events = self.queue.dispatch_ready()
         self.assertEqual([e["event"] for e in events], ["dispatched", "dispatched"])
         jobs = [self.runner.get_job(e["job_id"]) for e in events]
-        self.assertEqual(sorted(j.kernel_slug for j in jobs), ["run-tune-lr-0-1", "run-tune-lr-0-2"])
+        self.assertEqual(sorted(j.kernel_slug for j in jobs), ["tune-lr-0-1", "tune-lr-0-2"])
         self.assertEqual({j.title for j in jobs}, {j.kernel_slug for j in jobs})
         self.assertEqual(sorted(j.params["lr"] for j in jobs), [0.1, 0.2])
         self.assertTrue(all(j.params["epochs"] == 3 for j in jobs))

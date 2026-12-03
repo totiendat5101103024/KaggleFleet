@@ -84,33 +84,48 @@ This submitted resolution is an operator attestation, not an automated Kaggle ve
 
 | Method | Path | Body / query | Description |
 |---|---|---|---|
-| GET | `/api/runs` | `?limit=50&account=<id>` | Jobs, newest first |
+| GET | `/api/runs` | `?limit=50&account=<id>` | Internal and discovered external jobs, newest first |
 | POST | `/api/runs` | | Disabled (410); use the confirmed Save & Run All flow above |
-| GET | `/api/runs/:id` | `?refresh=1` | One job. Queued or running jobs are refreshed from Kaggle automatically. |
+| GET | `/api/runs/:id` | `?refresh=1` | One job. Submitted, queued or running jobs are refreshed from Kaggle automatically. |
 | GET | `/api/runs/:id/logs` | | Kernel logs: raw `logs`, plain `text` and parsed `progress` |
 | GET | `/api/runs/:id/logs/stream` | | Live logs as Server-Sent Events (see below) |
-| POST | `/api/runs/:id/download` | `{output_path?}` | Download outputs (defaults to `<outputs dir>/<slug>`) |
-| POST | `/api/runs/:id/stop` | `{confirm: true, save_outputs?}` | Stop a queued/running run by **deleting its kernel** on Kaggle (see below) |
+| GET | `/api/runs/:id/monitor` | | Poll through the injected status provider and return an uncertainty-aware snapshot |
+| GET | `/api/runs/:id/outputs` | Internal: `?version=<positive integer>`; external: omit `version` | List files for the exact internal version or the guarded latest external run |
+| POST | `/api/runs/:id/download-zip` | `{"zip": "metrics.zip", "destination": "...", "version"?, "overwrite"?}` | Download one selected ZIP; never extracts it or downloads checkpoints |
+| POST | `/api/runs/:id/download` | `{output_path?}` | Disabled (410); use `/outputs` then `/download-zip` |
+| POST | `/api/runs/:id/stop` | `{confirm: true, save_outputs?}` | Stop an internal run by **deleting its kernel** on Kaggle; external runs return `409` |
 | GET | `/api/runs/:id/files` | `?path=rel/path` | Without `path`: the downloaded files. With it: a preview |
 | GET | `/api/runs/:id/report` | `?format=json\|md\|html` | Run report (`html` is a standalone page) |
 
-**Stopping a run.** Kaggle has no public cancel call, so `POST /api/runs/:id/stop` deletes the kernel on
-Kaggle, with its earlier versions and their outputs. The body must contain `"confirm": true` (otherwise
-`400`). Output Kaggle still has for the kernel is downloaded first unless `"save_outputs": false`. The
-reply is `{"success": true, "stopped", "job", "kernel_deleted", "saved_outputs", "warnings",
-"cancelled_chunks"}`. `stopped` is `false`, and nothing is deleted, when the run had already ended on
-Kaggle. A job that is not `QUEUED`/`RUNNING` gives `400`, and a delete Kaggle refuses gives `502` with the
-job unchanged.
+**Monitor and ZIP outputs.** `GET /api/runs/:id/monitor` uses the injected monitor provider. The normal
+server remains CLI-backed unless a programmatic caller supplies an account-routed provider. Internal runs
+require a positive exact version (recorded by push acknowledgement or explicitly selected for outputs).
+Discovered external runs use their `lastRunTime` identity and the account-isolated CLI's latest-run
+output listing; omit `version` for them. `GET /api/runs` includes `run_origin` (`kagglefleet` or `external`)
+and, for external jobs, `external_run_key`. `POST /api/runs/:id/download-zip` downloads one chosen `.zip`
+without extracting it and refuses silent overwrite. `POST /api/runs/:id/download` returns `410` so the
+REST API cannot trigger a bulk output fetch. This does not disable the existing CLI/queue auto-download
+behavior for eligible internal runs.
+
+**Stopping a run.** Kaggle has no public cancel call, so `POST /api/runs/:id/stop` deletes an internal
+run's kernel on Kaggle, with its earlier versions and their outputs. The body must contain `"confirm": true`
+(otherwise `400`). Output Kaggle still has for the kernel is downloaded first unless
+`"save_outputs": false`. External runs return `409` and are never deleted by KaggleFleet; the member stops
+them directly on Kaggle.com. For an internal run, the reply is `{"success": true, "stopped", "job",
+"kernel_deleted", "saved_outputs", "warnings", "cancelled_chunks"}`. `stopped` is `false`, and nothing
+is deleted, when the run had already ended on Kaggle. A job that is not `QUEUED`/`RUNNING` gives `400`,
+and a delete Kaggle refuses gives `502` with the job unchanged.
 
 `GET /api/runs` adds `progress` to queued and running jobs, parsed from the stored log snippet (no Kaggle
 call): `{"kind": "epoch", "current": 3, "total": 10, "percent": 30.0, "metrics": {"loss": 0.41}}`, or
 `null`. `kind` is `epoch`, `step` or `percent`.
 
-**Live logs.** `GET /api/runs/:id/logs/stream` is a `text/event-stream`. Every 15 seconds the server
-fetches the log from Kaggle and sends `log` (`{"append": "new text"}`, or `{"reset": "full text"}` when the
-log no longer starts with what was sent), `status` (`{"status": "RUNNING"}`) and `progress` events. It
-ends with `end` (`{"reason": "finished" | "timeout" | "error", "status": ...}`) when the run finishes or
-after 30 minutes. At most 4 streams can be open at once (`429` otherwise).
+**Live logs.** `GET /api/runs/:id/logs/stream` is a `text/event-stream` for internal jobs. Every 15 seconds
+the server fetches the log from Kaggle and sends `log` (`{"append": "new text"}`, or `{"reset": "full text"}`
+when the log no longer starts with what was sent), `status` (`{"status": "RUNNING"}`) and `progress`
+events. It ends with `end` (`{"reason": "finished" | "timeout" | "error", "status": ...}`) when the run
+finishes or after 30 minutes. At most 4 streams can be open at once (`429` otherwise). External-run logs
+are snapshot refreshes only; the latest-run timestamp is verified before and after each request.
 
 **Files.** Only outputs inside the server's outputs directory are served (`403` otherwise). Paths with
 `..`, absolute paths and symbolic links are refused with `403`. A preview is `{"kind": "text", "text",
@@ -222,7 +237,7 @@ limit); it never changes the account's status.
 | POST | `/api/notifications/telegram` | `{"bot_token", "chat_id"}` | Set the Telegram channel |
 | POST | `/api/notifications/webhook` | `{"url"}` | Set the webhook channel |
 | POST | `/api/notifications/command` | `{"run"}` | Set the shell-command channel (`403` unless the server is bound to loopback) |
-| POST | `/api/notifications/events` | `{"events": ["QUEUE_ADDED", "PUSHED", "KAGGLE_QUEUED", "RUNNING", ...]}` | Choose the events that notify |
+| POST | `/api/notifications/events` | `{"events": ["QUEUE_ADDED", "PUSHED", "SUBMISSION_UNKNOWN", "KAGGLE_QUEUED", "RUNNING", ...]}` | Choose the events that notify |
 | POST | `/api/notifications/test` | | Send a test message; `{"success", "results"}` |
 | DELETE | `/api/notifications/:channel` | | Remove `telegram`, `webhook` or `command` |
 

@@ -70,7 +70,7 @@
     <div class="page-head">
       <div>
         <h2>Accounts</h2>
-        <p>Each account runs in its own sandbox. GPU hours are tracked from jobs launched here.</p>
+        <p>GPU and TPU quota is read from each Kaggle account. Running jobs are tracked by KaggleFleet.</p>
       </div>
       <div class="actions">
         <button class="btn" data-action="import"><svg class="icon"><use href="#i-import"/></svg>Import ~/.kaggle</button>
@@ -81,8 +81,8 @@
 
     <div class="stats">
       <div class="card stat"><div class="stat-label">Accounts</div><div class="stat-value" id="stat-accounts">0</div><div class="stat-note" id="stat-accounts-note">&nbsp;</div></div>
-      <div class="card stat"><div class="stat-label">GPU hours used · this week</div><div class="stat-value" id="stat-used">0</div><div class="stat-note" id="stat-used-note">tracked by KaggleFleet</div></div>
-      <div class="card stat"><div class="stat-label">GPU hours left · estimate</div><div class="stat-value" id="stat-left">0</div><div class="stat-note" id="stat-left-note">of 0 h weekly</div></div>
+      <div class="card stat"><div class="stat-label">GPU hours used · Kaggle this week</div><div class="stat-value" id="stat-used">0</div><div class="stat-note" id="stat-used-note">Kaggle quota source</div></div>
+      <div class="card stat"><div class="stat-label">GPU hours left · Kaggle</div><div class="stat-value" id="stat-left">0</div><div class="stat-note" id="stat-left-note">of 0 h weekly</div></div>
       <div class="card stat"><div class="stat-label">Running now</div><div class="stat-value" id="stat-running">0</div><div class="stat-note">queued or running jobs</div></div>
     </div>
 
@@ -104,11 +104,25 @@
     <div class="launch">
       <div>
         <div class="section-title">Notebooks</div>
+        <div class="nb-search">
+          <label for="nb-search" class="muted small">Search by notebook title</label>
+          <input id="nb-search" class="input" type="search"
+            placeholder="Type a notebook title..."
+            autocomplete="off" spellcheck="false">
+        </div>
+        <label for="nb-dir-input" class="muted small">Notebook folder (absolute path)</label>
+        <div style="display:flex;gap:8px;align-items:center;margin:8px 0;max-width:760px">
+          <input id="nb-dir-input" type="text" autocomplete="off" spellcheck="false"
+            placeholder="/path/to/your/notebooks"
+            style="flex:1;min-width:0;padding:10px 12px;border:1px solid #465164;border-radius:8px;background:#111827;color:#f9fafb">
+          <button type="button" class="btn" data-action="set-notebooks-dir">Apply &amp; rescan</button>
+        </div>
         <div class="nb-dir mono" id="nb-dir"></div>
         <div id="notebooks-list" class="nb-list"></div>
       </div>
 
       <form id="launch-form" class="card panel form" autocomplete="off">
+        <div class="panel-fields">
         <h3><svg class="icon-lg"><use href="#i-rocket"/></svg><span id="launch-heading">Run settings</span></h3>
 
         <div class="seg" id="launch-mode">
@@ -241,7 +255,10 @@
 
         <div class="callout hidden" id="p100-note"><svg class="icon"><use href="#i-info"/></svg><span>P100 is retired on Kaggle; the run is placed on a replacement GPU.</span></div>
 
+        </div>
+        <div class="panel-footer">
         <button type="submit" class="btn btn-primary btn-block" id="btn-launch"><svg class="icon"><use href="#i-rocket"/></svg>Push &amp; run on Kaggle</button>
+        </div>
       </form>
     </div>
   </section>
@@ -254,9 +271,33 @@
         <p>Status is refreshed from Kaggle while a job is queued or running.</p>
       </div>
       <div class="actions filters">
-        <select id="jobs-filter" class="input"><option value="">All accounts</option></select>
+        <input id="jobs-search" class="input" type="search" placeholder="Search kernel, account, error…" aria-label="Search jobs">
+        <select id="jobs-filter" class="input" aria-label="Filter by account"><option value="">All accounts</option></select>
         <label class="toggle-line"><input type="checkbox" id="jobs-auto" checked>Auto-refresh</label>
         <button class="btn" data-action="reload-jobs"><svg class="icon"><use href="#i-refresh"/></svg>Refresh</button>
+      </div>
+    </div>
+
+    <div class="jobs-toolbar">
+      <div id="jobs-status" class="jobs-status" role="group" aria-label="Filter jobs by status">
+        <button type="button" class="jobs-status-button active" data-status="" data-count-key="all" aria-pressed="true">All <span data-count="all">0</span></button>
+        <button type="button" class="jobs-status-button" data-status="QUEUED,RUNNING,STAGING,SUBMITTED,UNKNOWN" data-count-key="active" aria-pressed="false">Active <span data-count="active">0</span></button>
+        <button type="button" class="jobs-status-button" data-status="COMPLETE,DOWNLOADED" data-count-key="succeeded" aria-pressed="false">Succeeded <span data-count="succeeded">0</span></button>
+        <button type="button" class="jobs-status-button" data-status="ERROR" data-count-key="ERROR" aria-pressed="false">Failed <span data-count="ERROR">0</span></button>
+        <button type="button" class="jobs-status-button" data-status="CANCELLED" data-count-key="CANCELLED" aria-pressed="false">Cancelled <span data-count="CANCELLED">0</span></button>
+      </div>
+      <div class="jobs-pager">
+        <label class="toggle-line" for="jobs-page-size">Rows
+          <select id="jobs-page-size" class="input jobs-page-size">
+            <option value="10">10</option>
+            <option value="25" selected>25</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+          </select>
+        </label>
+        <span id="jobs-range" class="small muted" aria-live="polite">0 jobs</span>
+        <button type="button" id="jobs-prev" class="btn btn-sm" disabled>‹ Prev</button>
+        <button type="button" id="jobs-next" class="btn btn-sm" disabled>Next ›</button>
       </div>
     </div>
 

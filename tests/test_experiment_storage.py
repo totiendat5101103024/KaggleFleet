@@ -481,6 +481,61 @@ def test_push_explicit_kaggle_rejection_is_definite_error(tmp_path, monkeypatch)
     assert pushed.submission_phase == "rejected"
 
 
+def test_push_save_kernel_http_400_title_slug_rejection_is_definite_error(
+    tmp_path, monkeypatch
+):
+    _, runner, notebook = _build_runner(tmp_path)
+    job = runner.submit_job(RunOptions(notebook=str(notebook)))
+
+    rejection = (
+        "Your kernel title does not resolve to the specified id. "
+        "This may result in surprising behavior.\\n"
+        "400 Client Error: Bad Request for url: "
+        "https://api.kaggle.com/v1/kernels.KernelsApiService/SaveKernel"
+    )
+    monkeypatch.setattr(
+        runner.account_manager,
+        "run_kaggle",
+        lambda *args, **kwargs: MagicMock(
+            returncode=1,
+            stdout=rejection,
+            stderr="",
+        ),
+    )
+
+    pushed = runner.push_job(job.id)
+
+    assert pushed.status == JobStatus.ERROR
+    assert pushed.status_uncertain is False
+    assert pushed.submission_phase == "rejected"
+    assert pushed.exit_code == 1
+    assert "SaveKernel" in pushed.last_log_snippet
+
+
+def test_unrelated_kaggle_http_400_remains_unknown(tmp_path, monkeypatch):
+    _, runner, notebook = _build_runner(tmp_path)
+    job = runner.submit_job(RunOptions(notebook=str(notebook)))
+
+    monkeypatch.setattr(
+        runner.account_manager,
+        "run_kaggle",
+        lambda *args, **kwargs: MagicMock(
+            returncode=1,
+            stdout=(
+                "400 Client Error: Bad Request for url: "
+                "https://api.kaggle.com/v1/kernels.KernelsApiService/GetKernel"
+            ),
+            stderr="",
+        ),
+    )
+
+    pushed = runner.push_job(job.id)
+
+    assert pushed.status == JobStatus.UNKNOWN
+    assert pushed.status_uncertain is True
+    assert pushed.submission_phase == "outcome_unknown"
+
+
 def test_push_nonzero_exit_without_rejection_becomes_unknown(tmp_path, monkeypatch):
     _, runner, notebook = _build_runner(tmp_path)
     job = runner.submit_job(RunOptions(notebook=str(notebook)))
@@ -538,6 +593,10 @@ def test_same_job_cannot_be_pushed_twice(tmp_path, monkeypatch):
 
     assert first.status == JobStatus.SUBMITTED
     assert second.status == JobStatus.SUBMITTED
+    assert first.submitted_at
+    assert second.submitted_at == first.submitted_at
+    assert first.started_at is None
+    assert second.started_at is None
     assert len(calls) == 1
 
 

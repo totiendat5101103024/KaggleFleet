@@ -11,10 +11,13 @@ No CORS headers are emitted.
 
 from __future__ import annotations
 
+import codecs
 import json
 import mimetypes
+import queue
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -28,11 +31,13 @@ from urllib.parse import urlparse
 
 from .api_handlers import ApiDispatcher, RawResponse
 from ..account_manager import AccountManager
-from ..notebook_manager import NotebookManager
 from ..kaggle_runner import KaggleRunner
 from ..models import JobStatus
-from ..run_reports import log_text, parse_progress
+from ..monitor import MonitorStatusProvider
+from ..notebook_manager import NotebookManager
 from ..notifications import get_notifier
+from ..output_manager import OutputAdapter
+from ..run_reports import log_text, parse_progress
 from ..storage import StorageEngine
 from ..worker import FleetWorker, WorkerBusyError, worker_status
 
@@ -53,6 +58,7 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
     # `log_stream_interval` seconds, so both the rate and the count are capped.
     log_stream_interval: float = 15.0
     log_stream_max_seconds: float = 1800.0
+    log_stream_heartbeat_interval: float = 1.0
     log_streams: threading.BoundedSemaphore = threading.BoundedSemaphore(4)
 
     server_version = "KaggleFleet"
@@ -265,6 +271,10 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/"):
             status_code, response_data = self.dispatcher.dispatch("POST", path, query_string=query, body_data=body_data)
+            if path.startswith("/api/notifications/") and status_code < 400:
+                control = getattr(self, "telegram_control", None)
+                if control is not None:
+                    control.start_background()
             self._send_json(status_code, response_data)
             return
 
@@ -279,6 +289,10 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
             if not self._api_request_allowed("DELETE"):
                 return
             status_code, response_data = self.dispatcher.dispatch("DELETE", path, query_string=query)
+            if path.startswith("/api/notifications/"):
+                control = getattr(self, "telegram_control", None)
+                if control is not None:
+                    control.start_background()
             self._send_json(status_code, response_data)
             return
 
@@ -293,10 +307,11 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
 
     def _stream_logs(self, job_id: str) -> None:
         """
-        GET /api/runs/:id/logs/stream: `log` events carry new log text
-        ({"append": ...}, or {"reset": ...} when Kaggle's log no longer starts
-        with what was sent), plus `progress` and `status` events. Ends with an
-        `end` event when the job finishes or after `log_stream_max_seconds`.
+        Stream live Kaggle CLI output to the browser.
+
+        The reader thread keeps pipe reads from blocking SSE heartbeats.
+        Closing the browser causes the handler to leave stream_kaggle(),
+        which terminates only the local CLI process, not the Kaggle job.
         """
         runner = self.dispatcher.runner
         job = runner.get_job(job_id)
@@ -304,8 +319,21 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": f"Job '{job_id}' not found"})
             return
         if not self.log_streams.acquire(blocking=False):
-            self._send_json(429, {"error": "Too many live log streams are open; close one first."})
+            self._send_json(
+                429,
+                {"error": "Too many live log streams are open; close one first."},
+            )
             return
+
+        client_closed = False
+        stream_error = None
+        timed_out = False
+        return_code = None
+        progress_text = ""
+        external_identity_lost = False
+        stop_reader = threading.Event()
+        reader_thread = None
+
         try:
             self.send_response(200)
             self._send_security_headers()
@@ -316,41 +344,245 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.close_connection = True
             self.wfile.write(b"retry: 30000\n\n")
-            sent = ""
-            deadline = time.monotonic() + self.log_stream_max_seconds
-            while True:
-                # Without a worker nothing else refreshes the status from Kaggle.
-                if job.status not in _FINISHED and not worker_status(runner.storage.base_dir)["running"]:
-                    try:
-                        job = runner.check_status(job.id)
-                    except Exception:
-                        pass
-                text = log_text(runner.get_logs(job.id))
-                if text.startswith(sent):
-                    if len(text) > len(sent):
-                        self._sse("log", {"append": text[len(sent):]})
-                else:
-                    self._sse("log", {"reset": text})
-                sent = text
-                job = runner.get_job(job.id) or job
+            self.wfile.flush()
+
+            if job.status in _FINISHED:
+                completed_text = log_text(runner.get_logs(job.id))
+                if completed_text:
+                    self._sse("log", {"append": completed_text})
+                progress = parse_progress(completed_text)
+                if progress:
+                    self._sse("progress", progress)
                 self._sse("status", {"status": job.status})
-                self._sse("progress", parse_progress(text) or {})
-                if job.status in _FINISHED:
-                    reason = "outcome_unknown" if job.status == JobStatus.UNKNOWN else "finished"
-                    self._sse("end", {"reason": reason, "status": job.status})
-                    return
-                if time.monotonic() >= deadline:
-                    self._sse("end", {"reason": "timeout", "status": job.status})
-                    return
-                time.sleep(self.log_stream_interval)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            return                                   # the browser closed the stream
-        except Exception as e:                       # e.g. the job or its account was removed
+                reason = (
+                    "outcome_unknown"
+                    if job.status == JobStatus.UNKNOWN else "finished"
+                )
+                self._sse("end", {"reason": reason, "status": job.status})
+                return
+
+            deadline = time.monotonic() + self.log_stream_max_seconds
+            heartbeat = max(0.1, float(self.log_stream_heartbeat_interval))
+            status_interval = max(0.1, float(self.log_stream_interval))
+            next_status = time.monotonic() + status_interval
+            # Recheck the latest-run timestamp during external streams. Kaggle's
+            # follow endpoint is kernel-latest, so a new run must stop this stream.
+            external_check_interval = status_interval
+            next_external_check = time.monotonic() + external_check_interval
+            last_status = job.status
+            last_progress = None
+
+            self._sse("status", {"status": job.status})
+
             try:
-                self._sse("end", {"reason": "error", "error": str(e)})
+                try:
+                    with runner.stream_logs(job.id) as proc:
+                        if proc.stdout is None:
+                            raise RuntimeError(
+                                "Kaggle CLI did not provide a stdout pipe."
+                            )
+
+                        chunks: queue.Queue[Any] = queue.Queue(maxsize=32)
+
+                        def enqueue(item: Any) -> bool:
+                            while not stop_reader.is_set():
+                                try:
+                                    chunks.put(item, timeout=0.2)
+                                    return True
+                                except queue.Full:
+                                    continue
+                            return False
+
+                        def pump_stdout() -> None:
+                            try:
+                                while not stop_reader.is_set():
+                                    chunk = proc.stdout.read(4096)
+                                    if not chunk:
+                                        break
+                                    if not enqueue(chunk):
+                                        return
+                            except Exception as exc:
+                                enqueue(exc)
+                            finally:
+                                enqueue(None)
+
+                        reader_thread = threading.Thread(
+                            target=pump_stdout,
+                            name=f"kfleet-log-reader-{job.id}",
+                            daemon=True,
+                        )
+                        reader_thread.start()
+
+                        decoder = codecs.getincrementaldecoder("utf-8")(
+                            errors="replace"
+                        )
+                        reached_eof = False
+
+                        try:
+                            while True:
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    timed_out = True
+                                    break
+
+                                try:
+                                    item = chunks.get(
+                                        timeout=min(heartbeat, remaining)
+                                    )
+                                except queue.Empty:
+                                    # Heartbeats also let us notice a newer external
+                                    # run even while Kaggle is not producing log lines.
+                                    if (
+                                        job.run_origin == "external"
+                                        and time.monotonic() >= next_external_check
+                                    ):
+                                        runner.verify_external_run_identity(job.id)
+                                        next_external_check = (
+                                            time.monotonic() + external_check_interval
+                                        )
+                                    self.wfile.write(b": keep-alive\n\n")
+                                    self.wfile.flush()
+                                    item = ...
+
+                                if item is None:
+                                    reached_eof = True
+                                    break
+
+                                if item is not ...:
+                                    if isinstance(item, Exception):
+                                        raise item
+
+                                    if (
+                                        job.run_origin == "external"
+                                        and time.monotonic() >= next_external_check
+                                    ):
+                                        # Verify before forwarding this chunk. If the
+                                        # kernel has a newer run, discard the chunk
+                                        # rather than mixing the two sessions' logs.
+                                        runner.verify_external_run_identity(job.id)
+                                        next_external_check = (
+                                            time.monotonic() + external_check_interval
+                                        )
+
+                                    decoded = decoder.decode(item)
+                                    if decoded:
+                                        self._sse("log", {"append": decoded})
+                                        progress_text = (
+                                            progress_text + decoded
+                                        )[-131072:]
+
+                                        progress = parse_progress(progress_text)
+                                        if progress and progress != last_progress:
+                                            self._sse("progress", progress)
+                                            last_progress = progress
+
+                                now = time.monotonic()
+                                if now >= next_status:
+                                    latest = runner.get_job(job.id) or job
+                                    if latest.status != last_status:
+                                        job = latest
+                                        last_status = job.status
+                                        self._sse(
+                                            "status", {"status": job.status}
+                                        )
+                                    next_status = now + status_interval
+
+                            if reached_eof:
+                                if job.run_origin == "external":
+                                    # Final guard closes the race between the last
+                                    # chunk and normal stream termination.
+                                    runner.verify_external_run_identity(job.id)
+                                trailing = decoder.decode(b"", final=True)
+                                if trailing:
+                                    self._sse("log", {"append": trailing})
+                                    progress_text = (
+                                        progress_text + trailing
+                                    )[-131072:]
+                                    progress = parse_progress(progress_text)
+                                    if progress and progress != last_progress:
+                                        self._sse("progress", progress)
+                                        last_progress = progress
+
+                                try:
+                                    return_code = proc.wait(timeout=5)
+                                except subprocess.TimeoutExpired:
+                                    timed_out = True
+                        finally:
+                            stop_reader.set()
+                finally:
+                    stop_reader.set()
+                    if reader_thread is not None:
+                        reader_thread.join(timeout=1)
+
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                client_closed = True
+            except Exception as exc:
+                stream_error = str(exc)
+                if job.run_origin == "external":
+                    latest_after_error = runner.get_job(job.id)
+                    if (
+                        latest_after_error is not None
+                        and latest_after_error.status == JobStatus.UNKNOWN
+                        and latest_after_error.status_uncertain
+                    ):
+                        external_identity_lost = True
+                        progress_text = ""
+
+            # The follow process has now exited or been terminated. Refresh
+            # status only after its credential refresh/cleanup has completed.
+            latest = runner.get_job(job.id) or job
+            if latest.status not in _FINISHED:
+                try:
+                    if not worker_status(runner.storage.base_dir)["running"]:
+                        latest = runner.check_status(job.id)
+                except Exception:
+                    pass
+            latest = runner.get_job(job.id) or latest
+
+            if progress_text and not external_identity_lost:
+                lines = progress_text.strip().splitlines()
+                if lines:
+                    latest.last_log_snippet = "\n".join(lines[-10:])
+                    runner.save_job(latest)
+
+            if client_closed:
+                return
+
+            self._sse("status", {"status": latest.status})
+            final_progress = parse_progress(progress_text)
+            if final_progress:
+                self._sse("progress", final_progress)
+
+            if latest.status in _FINISHED:
+                reason = (
+                    "outcome_unknown"
+                    if latest.status == JobStatus.UNKNOWN else "finished"
+                )
+            elif timed_out:
+                reason = "timeout"
+            elif stream_error or (
+                return_code is not None and return_code != 0
+            ):
+                reason = "error"
+            else:
+                reason = "stream_closed"
+
+            end_data = {"reason": reason, "status": latest.status}
+            if stream_error:
+                end_data["error"] = stream_error
+            if return_code not in (None, 0):
+                end_data["exit_code"] = return_code
+            self._sse("end", end_data)
+
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+        except Exception as exc:
+            try:
+                self._sse("end", {"reason": "error", "error": str(exc)})
             except OSError:
                 pass
         finally:
+            stop_reader.set()
             self.log_streams.release()
 
     def _send_raw(self, status_code: int, raw: RawResponse) -> None:
@@ -460,6 +692,10 @@ class KaggleFleetServer:
         outputs_dir: str | Path | None = None,
         allowed_hosts: list[str] | None = None,
         background_worker: bool = False,
+        output_adapter: OutputAdapter | None = None,
+        status_provider: MonitorStatusProvider | None = None,
+        skip_auto_download_account_ids: tuple[str, ...] = (),
+        discover_external_runs: bool = False,
     ) -> None:
         self.host = host
         self.port = port
@@ -474,6 +710,8 @@ class KaggleFleetServer:
             outputs_dir=outputs_dir,
             notifier=get_notifier(self.storage.base_dir / "notifications.json"),
         )
+        if getattr(self.runner, "notifier", None) is None:
+            self.runner.notifier = get_notifier(self.storage.base_dir / "notifications.json")
 
         self.is_exposed = host not in ("127.0.0.1", "localhost", "::1")
         self.dispatcher = ApiDispatcher(
@@ -482,6 +720,8 @@ class KaggleFleetServer:
             runner=self.runner,
             storage=self.storage,
             allow_command_config=not self.is_exposed,
+            output_adapter=output_adapter,
+            status_provider=status_provider,
         )
 
         # Create handler class with injected dispatcher
@@ -507,9 +747,23 @@ class KaggleFleetServer:
         Handler.allowed_hosts = frozenset(hosts)
         Handler.log_streams = threading.BoundedSemaphore(4)
 
+        from ..telegram_control import TelegramControlBot
+
+        self.telegram_control = TelegramControlBot(
+            notifier=getattr(self.runner, "notifier", None),
+            runner=self.runner,
+            account_manager=self.account_manager,
+            dispatcher=self.dispatcher,
+            state_dir=self.storage.base_dir,
+            log=lambda message: print(f"[telegram] {message}", flush=True),
+        )
+        Handler.telegram_control = self.telegram_control
+
         self.httpd = _QuietThreadingHTTPServer((self.host, self.port), Handler)
         # In case port was 0, retrieve bound port
         self.server_port = self.httpd.server_port
+        if self.telegram_control.configured:
+            self.telegram_control.start_background()
         self._server_thread: threading.Thread | None = None
         self._is_running = False
         self._shutdown_lock = threading.Lock()
@@ -519,8 +773,14 @@ class KaggleFleetServer:
         self.worker: FleetWorker | None = None
         self.worker_note = "disabled"
         if background_worker:
-            worker = FleetWorker(self.runner, owner="serve",
-                                 log=lambda msg: print(f"[worker] {msg}", flush=True))
+            worker = FleetWorker(
+                self.runner,
+                owner="serve",
+                log=lambda msg: print(f"[worker] {msg}", flush=True),
+                status_provider=status_provider,
+                skip_auto_download_account_ids=skip_auto_download_account_ids,
+                discover_external_runs=discover_external_runs,
+            )
             try:
                 worker.start_background()
                 self.worker, self.worker_note = worker, "running in this server"
@@ -566,6 +826,9 @@ class KaggleFleetServer:
                 self.worker.join(timeout=5)
                 self.worker.release()
                 self.worker = None
+            if self.telegram_control is not None:
+                self.telegram_control.stop()
+                self.telegram_control.join(timeout=15)
 
 
 def run_server(
@@ -576,11 +839,32 @@ def run_server(
     outputs_dir: str | Path | None = None,
     allowed_hosts: list[str] | None = None,
     background_worker: bool = True,
+    output_adapter: OutputAdapter | None = None,
+    status_provider: MonitorStatusProvider | None = None,
+    skip_auto_download_account_ids: tuple[str, ...] = (),
+    account_manager: AccountManager | None = None,
+    notebook_manager: NotebookManager | None = None,
+    runner: KaggleRunner | None = None,
+    storage: StorageEngine | None = None,
+    discover_external_runs: bool = False,
 ) -> int:
     """CLI runner helper for serving the web dashboard."""
-    server = KaggleFleetServer(host=host, port=port, notebooks_dir=notebooks_dir,
-                               outputs_dir=outputs_dir, allowed_hosts=allowed_hosts,
-                               background_worker=background_worker)
+    server = KaggleFleetServer(
+        host=host,
+        port=port,
+        notebooks_dir=notebooks_dir,
+        outputs_dir=outputs_dir,
+        allowed_hosts=allowed_hosts,
+        background_worker=background_worker,
+        output_adapter=output_adapter,
+        status_provider=status_provider,
+        skip_auto_download_account_ids=skip_auto_download_account_ids,
+        account_manager=account_manager,
+        notebook_manager=notebook_manager,
+        runner=runner,
+        storage=storage,
+        discover_external_runs=discover_external_runs,
+    )
     shown_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     url = f"http://{shown_host}:{server.server_port}"
     print(f"\n KaggleFleet web panel is running at: {url}")

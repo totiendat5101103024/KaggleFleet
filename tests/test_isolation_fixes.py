@@ -180,6 +180,7 @@ class TestRunLifecycle(_Base):
             stderr="HTTPSConnectionPool: Max retries exceeded (NameResolutionError)")
         job = self.runner.check_status(self.job.id)
         self.assertEqual(job.status, JobStatus.SUBMITTED)
+        self.assertIsNone(job.started_at)
         run.return_value = MagicMock(returncode=0, stderr="",
                                      stdout='x has status "KernelWorkerStatus.ERROR"')
         self.assertEqual(self.runner.check_status(self.job.id).status, JobStatus.ERROR)

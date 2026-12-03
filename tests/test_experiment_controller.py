@@ -506,6 +506,118 @@ class TestController(_Base):
         report = self.preflight.run(self.entry.notebook_id)
         self.assertTrue(report.can_run, report.to_dict())
 
+    def test_consumed_confirmation_reconciles_exact_save_kernel_400_rejection(self):
+        payload = self.controller.prepare(self.entry.notebook_id)
+        cid = payload["confirmation_id"]
+        rejection = (
+            "Your kernel title does not resolve to the specified id.\\n"
+            "400 Client Error: Bad Request for url: "
+            "https://api.kaggle.com/v1/kernels.KernelsApiService/SaveKernel"
+        )
+        job = JobRecord(
+            id="job_save_kernel_400",
+            account_id=self.account.id,
+            username="alice",
+            kernel_slug=self.entry.kernel_slug or "run",
+            kernel_id=f"alice/{self.entry.kernel_slug or 'run'}",
+            title="run",
+            notebook_path=str(self.nb_path),
+            staging_path="",
+            notebook_id=self.entry.notebook_id,
+            status=JobStatus.UNKNOWN,
+            status_uncertain=True,
+            submission_phase="outcome_unknown",
+            push_invoked_at=utc_now_iso(),
+            exit_code=1,
+            last_log_snippet=rejection,
+            reservation_id=cid,
+        )
+        self.runner.save_job(job)
+
+        record = self.controller.get(cid)
+        self.controller._mark(
+            record,
+            "consumed",
+            job_id=job.id,
+            submission_phase="push_invoked",
+            outcome_uncertain=True,
+            error="Push outcome was previously classified as uncertain.",
+        )
+
+        resolved = self.controller.reconcile_not_submitted(
+            cid,
+            acknowledgement="I_VERIFIED_NO_RUN_ON_KAGGLE",
+            note=(
+                "Verified the Kaggle target; SaveKernel returned HTTP 400 "
+                "and no matching kernel version was created."
+            ),
+        )
+
+        self.assertEqual(resolved["status"], "reconciled_not_submitted")
+        self.assertFalse(resolved["outcome_uncertain"])
+        self.assertFalse(resolved["recovery_required"])
+        self.assertEqual(
+            resolved["manual_reconciliation"]["method"],
+            "kaggle_save_kernel_http_400_evidence",
+        )
+
+        saved_job = self.runner.get_job(job.id)
+        self.assertEqual(saved_job.status, JobStatus.ERROR)
+        self.assertFalse(saved_job.status_uncertain)
+        self.assertEqual(saved_job.submission_phase, "rejected")
+        self.assertIsNotNone(saved_job.completed_at)
+        self.assertIn("SaveKernel", saved_job.error_message)
+        self.assertIn("400 Client Error", saved_job.last_log_snippet)
+
+        with self.assertRaisesRegex(ControllerError, "cannot be reused"):
+            self.controller.confirm(cid, token=payload["token"])
+
+    def test_consumed_unknown_transport_error_cannot_be_reconciled_as_rejection(self):
+        payload = self.controller.prepare(self.entry.notebook_id)
+        cid = payload["confirmation_id"]
+        job = JobRecord(
+            id="job_transport_unknown",
+            account_id=self.account.id,
+            username="alice",
+            kernel_slug=self.entry.kernel_slug or "run",
+            kernel_id=f"alice/{self.entry.kernel_slug or 'run'}",
+            title="run",
+            notebook_path=str(self.nb_path),
+            staging_path="",
+            notebook_id=self.entry.notebook_id,
+            status=JobStatus.UNKNOWN,
+            status_uncertain=True,
+            submission_phase="outcome_unknown",
+            push_invoked_at=utc_now_iso(),
+            exit_code=1,
+            last_log_snippet="Connection closed\\nTransport error",
+            reservation_id=cid,
+        )
+        self.runner.save_job(job)
+
+        record = self.controller.get(cid)
+        self.controller._mark(
+            record,
+            "consumed",
+            job_id=job.id,
+            submission_phase="push_invoked",
+            outcome_uncertain=True,
+            error="Transport outcome is unknown.",
+        )
+
+        with self.assertRaisesRegex(ControllerError, "does not contain"):
+            self.controller.reconcile_not_submitted(
+                cid,
+                acknowledgement="I_VERIFIED_NO_RUN_ON_KAGGLE",
+                note="Checked Kaggle and found no matching kernel version.",
+            )
+
+        unchanged = self.runner.get_job(job.id)
+        self.assertEqual(unchanged.status, JobStatus.UNKNOWN)
+        self.assertTrue(unchanged.status_uncertain)
+        self.assertEqual(self.controller.get(cid)["status"], "consumed")
+        self.assertTrue(self.controller.get(cid)["outcome_uncertain"])
+
     def test_concurrent_confirm_claims_only_once(self):
         payload = self.controller.prepare(self.entry.notebook_id)
         confirmation_id = payload["confirmation_id"]

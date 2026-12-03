@@ -190,7 +190,7 @@ class TestServerE2EVerification(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("notebook", body)
         self.assertEqual(body["notebook"]["name"], "00_data_prep.ipynb")
-        self.assertEqual(body["notebook"]["slug"], "nb-00-data-prep")
+        self.assertEqual(body["notebook"]["slug"], "00-data-prep")
         self.assertGreater(body["notebook"]["total_cells"], 0)
         self.assertIn("cell_preview", body)
         self.assertGreaterEqual(len(body["cell_preview"]), 1)
@@ -231,12 +231,16 @@ class TestServerE2EVerification(unittest.TestCase):
         self.assertIn("job", body)
 
         job_id = body["job"]["id"]
-        self.assertEqual(body["job"]["kernel_slug"], "nb-00-data-prep")
+        self.assertEqual(body["job"]["kernel_slug"], "00-data-prep")
         self.assertTrue(Path(body["job"]["staging_path"]).is_dir())
 
         status, body, _ = self._request("/api/runs")
         self.assertEqual(len(body["jobs"]), 1)
         self.assertEqual(body["jobs"][0]["id"], job_id)
+        self.assertEqual(body["total"], 1)
+        self.assertEqual(body["offset"], 0)
+        self.assertEqual(body["limit"], 50)
+        self.assertIsInstance(body["counts"], dict)
 
         status, body, _ = self._request(f"/api/runs/{job_id}")
         self.assertEqual(status, 200)
@@ -260,6 +264,14 @@ class TestServerE2EVerification(unittest.TestCase):
         self.assertIn("tab-accounts", content)
         self.assertIn("tab-launch", content)
         self.assertIn("tab-jobs", content)
+        for jobs_control in (
+            'id="jobs-search"',
+            'id="jobs-status"',
+            'id="jobs-page-size"',
+            'id="jobs-prev"',
+            'id="jobs-next"',
+        ):
+            self.assertIn(jobs_control, content)
 
         # Explicit /index.html
         status, content, headers = self._request("/index.html")
@@ -271,6 +283,8 @@ class TestServerE2EVerification(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("javascript", headers.get("Content-Type", "").lower())
         self.assertIn("function loadAccounts", content)
+        self.assertIn("function jobsQueryUrl", content)
+        self.assertIn("function renderJobsPager", content)
 
         # /static/styles.css
         status, content, headers = self._request("/styles.css")

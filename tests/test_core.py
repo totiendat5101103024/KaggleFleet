@@ -271,7 +271,7 @@ class TestNotebookManager(unittest.TestCase):
     def test_slug_derivation(self):
         self.assertEqual(
             self.nb_mgr.derive_slug("00_data_prep.ipynb"),
-            "nb-00-data-prep",
+            "00-data-prep",
         )
         self.assertEqual(
             self.nb_mgr.derive_slug("my_custom_model.ipynb"),
@@ -356,13 +356,16 @@ class TestKaggleRunner(unittest.TestCase):
         self.assertEqual(job.status, JobStatus.QUEUED)
         self.assertTrue(Path(job.staging_path).exists())
 
-        # Push job
+        # Push acknowledgement means SUBMITTED, not yet RUNNING.
         pushed = self.runner.push_job(job.id)
         self.assertEqual(pushed.status, JobStatus.SUBMITTED)
+        self.assertIsNotNone(pushed.submitted_at)
         self.assertIsNone(pushed.started_at)
+
+        # Only a Kaggle status response confirms execution.
         mock_run.return_value = MagicMock(
             returncode=0,
-            stdout='alice_test/nb-00-data-prep has status "KernelWorkerStatus.RUNNING"',
+            stdout='has status "KernelWorkerStatus.RUNNING"',
             stderr="",
         )
         running = self.runner.check_status(job.id)

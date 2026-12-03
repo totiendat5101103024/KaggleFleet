@@ -415,6 +415,24 @@ class TestNotifications(Phase1Base):
         self.assertNotIn("SECRETPART", json.dumps(result))
         self.assertNotIn("SECRETPART", json.dumps(n.public_config()))
 
+    def test_send_retries_only_the_failed_notification_channel(self):
+        notifier = Notifier(self.tmp / "hub" / "n.json")
+        notifier.configure_telegram("111:test-token", "42")
+        notifier.configure_webhook("https://example.com/hook")
+        with patch.object(
+            notifier, "_send_telegram", return_value={"channel": "telegram", "ok": True}
+        ) as telegram, patch.object(
+            notifier, "_send_webhook", return_value={"channel": "webhook", "ok": True}
+        ) as webhook:
+            results = notifier.send(
+                NotificationEvent("COMPLETE", "done"),
+                only_channels={"telegram"},
+            )
+
+        self.assertEqual(results, [{"channel": "telegram", "ok": True}])
+        telegram.assert_called_once()
+        webhook.assert_not_called()
+
     def test_command_hook_gets_event_on_stdin_and_env(self):
         out = self.tmp / "hook.json"
         script = ("import json,os,sys; d=json.load(sys.stdin); "
@@ -435,6 +453,148 @@ class TestNotifications(Phase1Base):
             self.runner.check_status(job.id)
         events = [c.args[0].event_type for c in notifier.send.call_args_list]
         self.assertEqual(events, ["COMPLETE"])
+
+    def test_failed_status_notification_is_persisted_and_retried_per_channel(self):
+        notifier = MagicMock()
+        notifier.send.side_effect = [
+            [
+                {"channel": "telegram", "ok": False},
+                {"channel": "webhook", "ok": True},
+            ],
+            [{"channel": "telegram", "ok": True}],
+        ]
+        self.runner.notifier = notifier
+        job = self.add_job(self.alice)
+
+        self.runner._notify_once("COMPLETE", job, "The run completed while the host was offline.")
+
+        pending = self.storage.load_document(
+            "notification_outbox.json", lambda: {"schema_version": 1, "events": []}
+        )["events"]
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["failed_channels"], ["telegram"])
+        self.assertNotIn("COMPLETE", self.runner.get_job(job.id).notification_events)
+
+        self.assertEqual(self.runner.retry_pending_notifications(), 1)
+        self.assertIn("COMPLETE", self.runner.get_job(job.id).notification_events)
+        self.assertEqual(
+            notifier.send.call_args_list[1].kwargs["only_channels"], {"telegram"}
+        )
+        self.assertEqual(
+            self.storage.load_document(
+                "notification_outbox.json", lambda: {"schema_version": 1, "events": []}
+            )["events"],
+            [],
+        )
+
+    def test_worker_retries_pending_notifications_on_next_tick(self):
+        from kaggle_fleet.worker import FleetWorker
+
+        notifier = MagicMock()
+        notifier.send.side_effect = [
+            [{"channel": "telegram", "ok": False}],
+            [{"channel": "telegram", "ok": True}],
+        ]
+        self.runner.notifier = notifier
+        job = self.add_job(self.alice, status=JobStatus.COMPLETE)
+        self.runner._notify_once("COMPLETE", job, "Completed during host downtime.")
+
+        # Simulate a new KaggleFleet process loading the same persisted state.
+        from kaggle_fleet.kaggle_runner import KaggleRunner
+
+        restarted_runner = KaggleRunner(
+            account_manager=self.mgr,
+            notebook_manager=self.runner.notebook_manager,
+            storage=self.storage,
+            outputs_dir=self.runner.outputs_dir,
+            notifier=notifier,
+        )
+        worker = FleetWorker(
+            restarted_runner,
+            reload_notifier=False,
+            dispatch=False,
+            auto_download=False,
+            watchdog=False,
+        )
+        summary = worker.tick()
+
+        self.assertEqual(summary["notifications_retried"], 1)
+        self.assertIn("COMPLETE", restarted_runner.get_job(job.id).notification_events)
+
+    def test_legacy_default_events_are_upgraded_but_custom_events_are_preserved(self):
+        from kaggle_fleet.notifications import DEFAULT_EVENTS
+
+        legacy = [
+            "COMPLETE",
+            "ERROR",
+            "CANCELLED",
+            "PIPELINE_DONE",
+            "TOKEN_INVALID",
+            "QUOTA_DIGEST",
+        ]
+
+        legacy_path = self.tmp / "legacy" / "notifications.json"
+        legacy_path.parent.mkdir(parents=True)
+        legacy_path.write_text(
+            json.dumps({"events": legacy}),
+            encoding="utf-8",
+        )
+
+        notifier = Notifier(legacy_path)
+        self.assertEqual(notifier.enabled_events, DEFAULT_EVENTS)
+
+        saved = json.loads(legacy_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["events"], DEFAULT_EVENTS)
+
+        # Upgrade the intermediate defaults that predate SUBMISSION_UNKNOWN.
+        intermediate_path = self.tmp / "intermediate" / "notifications.json"
+        intermediate_path.parent.mkdir(parents=True)
+        intermediate_path.write_text(
+            json.dumps({
+                "events": [
+                    "QUEUE_ADDED", "PUSHED", "KAGGLE_QUEUED", "RUNNING",
+                    "COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE",
+                    "TOKEN_INVALID", "QUOTA_DIGEST",
+                ]
+            }),
+            encoding="utf-8",
+        )
+
+        intermediate = Notifier(intermediate_path)
+        self.assertEqual(intermediate.enabled_events, DEFAULT_EVENTS)
+        intermediate_saved = json.loads(
+            intermediate_path.read_text(encoding="utf-8")
+        )
+        self.assertEqual(intermediate_saved["events"], DEFAULT_EVENTS)
+
+        # Migrate the previous defaults while preserving explicitly custom selections.
+        pre_external_path = self.tmp / "pre_external" / "notifications.json"
+        pre_external_path.parent.mkdir(parents=True)
+        pre_external_path.write_text(
+            json.dumps({
+                "events": [
+                    "QUEUE_ADDED", "PUSHED", "SUBMISSION_UNKNOWN", "KAGGLE_QUEUED",
+                    "RUNNING", "COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE",
+                    "TOKEN_INVALID", "QUOTA_DIGEST",
+                ]
+            }),
+            encoding="utf-8",
+        )
+        pre_external = Notifier(pre_external_path)
+        self.assertEqual(pre_external.enabled_events, DEFAULT_EVENTS)
+
+        custom_path = self.tmp / "custom" / "notifications.json"
+        custom_path.parent.mkdir(parents=True)
+        custom_path.write_text(
+            json.dumps({"events": ["ERROR", "RUN_REPORT"]}),
+            encoding="utf-8",
+        )
+
+        custom = Notifier(custom_path)
+        self.assertEqual(custom.enabled_events, ["ERROR", "RUN_REPORT"])
+
+        custom_saved = json.loads(custom_path.read_text(encoding="utf-8"))
+        self.assertEqual(custom_saved["events"], ["ERROR", "RUN_REPORT"])
 
     def test_notifier_errors_never_break_the_runner(self):
         self.runner.notifier = MagicMock()

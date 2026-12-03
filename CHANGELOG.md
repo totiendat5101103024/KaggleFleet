@@ -4,11 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-04
 
 ### Added
-- Queue lifecycle notifications for queue entry and queue snapshot, accepted Kaggle pushes, Kaggle-side queued state, and confirmed running state.
-- Distinct SUBMITTED state and submitted timestamp after push acknowledgement; RUNNING now means Kaggle confirmed execution.
+- Jobs API pagination with bounded page sizes, offset navigation, status counts, account filtering and case-insensitive search across job identifiers and failure details.
+- Jobs Dashboard search, status tabs, result counts, configurable page size and previous/next navigation, while retaining version-aware and external-run action restrictions.
+- Opt-in Kaggle MCP read-only transport with runtime request-envelope support,
+  account-scoped status/output adapters and constrained ZIP downloads.
+- Version-pinned CLI output listing and single-ZIP download, plus REST monitor/output
+  routes with dependency injection; MCP remains disabled in the stock CLI server.
+- Queue and run lifecycle notifications for queue entry, accepted pushes, Kaggle-queued
+  state, confirmed execution, and terminal outcomes.
+- Persistent per-job notification event markers to suppress duplicate lifecycle messages.
+- Dedicated `SUBMISSION_UNKNOWN` notifications for ambiguous push outcomes, without automatic retries or duplicate generic queue errors.
+- Discovery and Dashboard tracking for runs launched directly on Kaggle.com by enabled, valid linked accounts, with origin-aware status notifications and latest-run-safe logs/ZIP outputs.
+- Read-only Telegram Control Center with private-chat authorization, `/start` inline menu, status/runs/accounts/quota/logs/output commands, persistent update offsets, and inline action buttons on job notifications.
+
+### Changed
+- Successful push acknowledgement is recorded as `SUBMITTED`; `RUNNING` now means
+  Kaggle has confirmed execution. Worker and queue reconciliation poll acknowledged
+  submissions before `started_at` is available.
+- The REST bulk-output endpoint now returns `410 Gone`; use exact-version output
+  listing and the selected-ZIP download endpoint instead.
+- External runs are routed through their linked account's CLI credentials, never through
+  the internal MCP `push_ack` monitor; destructive stop and automatic bulk downloads are disabled.
 
 ## [0.5.0] - 2026-12-01
 

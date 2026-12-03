@@ -35,7 +35,8 @@ class TestNotificationApi(WebBase):
         self.assertEqual((code, data["channels"]), (200, []))
         self.assertTrue(data["command_allowed"])
         self.assertTrue({
-            "QUEUE_ADDED", "PUSHED", "KAGGLE_QUEUED", "RUNNING"
+            "QUEUE_ADDED", "PUSHED", "SUBMISSION_UNKNOWN", "EXTERNAL_RUN_DETECTED",
+            "KAGGLE_QUEUED", "RUNNING"
         }.issubset(set(data["available_events"])))
 
         code, data = self.api.dispatch("POST", "/api/notifications/telegram",

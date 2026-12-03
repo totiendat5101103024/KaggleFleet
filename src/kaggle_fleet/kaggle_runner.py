@@ -4,14 +4,18 @@ Headless Kaggle kernel runner, status monitor, and output downloader.
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import re
 import shutil
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
+from collections.abc import Iterator
 from typing import Any
 
 from . import config
@@ -33,6 +37,14 @@ _PUSH_VERSION = re.compile(
 STOPPABLE = (JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING)
 _LOG_TIME = re.compile(r'"time"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
 _QUOTA_NOTE = re.compile(r"(\d+(?:\.\d+)?)\s*h", re.IGNORECASE)
+_NOTIFICATION_OUTBOX_FILE = "notification_outbox.json"
+_NOTIFICATION_OUTBOX_SCHEMA_VERSION = 1
+
+
+class ExternalRunSupersededError(RuntimeError):
+    """The current Kaggle latest-run identity no longer matches an imported run."""
+
+
 # `kaggle kernels status` prints: <user>/<slug> has status "KernelWorkerStatus.RUNNING"
 _STATUS_TOKEN = re.compile(r'status\s+"(?:KernelWorkerStatus\.)?([A-Za-z_]+)"', re.IGNORECASE)
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,49}$")
@@ -239,12 +251,52 @@ class KaggleRunner:
         def add(level: str, code: str, message: str) -> None:
             checks.append({"level": level, "code": code, "message": message})
 
-        if nb_data is None:
-            try:
-                _, nb_data = self.notebook_manager.inspect_notebook(options.notebook)
-            except (OSError, ValueError) as e:
+        notebook_info = None
+        try:
+            notebook_info, inspected_data = self.notebook_manager.inspect_notebook(options.notebook)
+            if nb_data is None:
+                nb_data = inspected_data
+        except (OSError, ValueError) as e:
+            if nb_data is None:
                 add("error", "notebook_invalid", str(e))
                 nb_data = None
+
+        if notebook_info is not None:
+            # Default: filename stem drives both values. If a caller explicitly
+            # overrides only the slug, mirror it as the title. If both are
+            # supplied, the identity guard below requires them to agree.
+            effective_title = options.title or options.slug or notebook_info.title
+            effective_slug = options.slug or self.notebook_manager.derive_slug(effective_title)
+            try:
+                title_slug = self.notebook_manager.derive_slug(effective_title)
+            except ValueError as exc:
+                title_slug = None
+                add("error", "kernel_identity_mismatch", str(exc))
+
+            if title_slug is not None and effective_slug != title_slug:
+                add(
+                    "error",
+                    "kernel_identity_mismatch",
+                    f"Kernel title '{effective_title}' maps to slug '{title_slug}', "
+                    f"but the selected slug is '{effective_slug}'. Use the notebook filename "
+                    "as the title and its filename-derived slug.",
+                )
+            elif title_slug is not None:
+                collisions = self.notebook_manager.find_slug_collisions(
+                    effective_slug, options.notebook
+                )
+                if collisions:
+                    locations = ", ".join(
+                        item.relative_path or item.name for item in collisions[:5]
+                    )
+                    add(
+                        "error",
+                        "slug_collision",
+                        f"Kernel slug '{effective_slug}' is shared by another local notebook: "
+                        f"{locations}. Rename one notebook file before submitting; titles are "
+                        "kept equal to their filename stems.",
+                    )
+
         if nb_data is not None:
             cells = nb_data.get("cells")
             if not isinstance(cells, list):
@@ -292,53 +344,408 @@ class KaggleRunner:
 
         if options.force:
             for c in checks:
-                if c["level"] == "error" and c["code"] not in ("notebook_invalid", "params_invalid"):
+                if c["level"] == "error" and c["code"] not in (
+                    "notebook_invalid", "params_invalid",
+                    "kernel_identity_mismatch", "slug_collision",
+                ):
                     c["level"] = "warning"
                     c["message"] += " (ignored: --force)"
         return checks
 
     def _notify(self, event_type: str, job: JobRecord, message: str) -> None:
-        """Fire a notification if a notifier is attached. Never raises."""
+        """Queue a once-only notification; delivery failures are retried by the worker."""
+        self._notify_once(event_type, job, message)
+
+    def _send_notification_event(
+        self,
+        event: Any,
+        only_channels: list[str] | None = None,
+    ) -> tuple[bool, list[str] | None]:
+        """Return delivery success and the channels that need another attempt."""
+        if not self.notifier:
+            return False, None
+        try:
+            if only_channels is None:
+                results = self.notifier.send(event)
+            else:
+                results = self.notifier.send(event, only_channels=set(only_channels))
+            failed_channels: list[str] = []
+            for result in list(results or []):
+                if not isinstance(result, dict) or not result.get("ok", False):
+                    channel = result.get("channel") if isinstance(result, dict) else None
+                    if not isinstance(channel, str) or not channel:
+                        return False, None
+                    failed_channels.append(channel)
+            if failed_channels:
+                return False, list(dict.fromkeys(failed_channels))
+            # An empty result means that the event was filtered out or that
+            # no destination remains configured; it is not a delivery error.
+            return True, []
+        except Exception:
+            return False, None
+
+    def _notify_once(self, event_type: str, job: JobRecord, message: str) -> None:
+        """Persist a per-job notification before sending; failed sends stay retryable."""
         if not self.notifier:
             return
         try:
             from .notifications import NotificationEvent
-            self.notifier.send(NotificationEvent(
+
+            event = NotificationEvent(
                 event_type=event_type,
                 message=message,
                 job_id=job.id,
                 kernel_slug=job.kernel_slug,
                 username=job.username,
                 kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}" if job.kernel_id else None,
-            ))
-        except Exception:
-            pass  # notifications must never break the main workflow
+            )
+            event_id = hashlib.sha256(
+                f"{job.id}\0{event_type}".encode()
+            ).hexdigest()
 
-    def _notify_once(self, event_type: str, job: JobRecord, message: str) -> None:
-        """Atomically claim a per-job event so concurrent pollers cannot duplicate it."""
-        if not self.notifier:
-            return
-        try:
-            claimed = False
-            with self._lock, self.storage.transaction():
-                doc = self.storage.load_jobs_strict()
-                for raw in doc["jobs"]:
-                    if raw.get("id") != job.id:
-                        continue
-                    sent = list(raw.get("notification_events") or [])
-                    if event_type in sent:
-                        job.notification_events = sent
+            # This named lock prevents two KaggleFleet processes from sending
+            # the same pending event concurrently. The outbox itself remains
+            # durable if this process exits while the laptop is offline.
+            with self.storage.notification_lock(event_id, blocking=False) as acquired:
+                if not acquired:
+                    return
+                with self._lock, self.storage.transaction():
+                    jobs_doc = self.storage.load_jobs_strict()
+                    raw_job = next(
+                        (raw for raw in jobs_doc["jobs"] if raw.get("id") == job.id),
+                        None,
+                    )
+                    if raw_job is None:
                         return
-                    sent.append(event_type)
-                    raw["notification_events"] = sent
-                    job.notification_events = sent
-                    self.storage.save_jobs(doc)
-                    claimed = True
-                    break
-            if claimed:
-                self._notify(event_type, job, message)
+                    sent_events = raw_job.get("notification_events")
+                    sent_events = sent_events if isinstance(sent_events, list) else []
+                    job.notification_events = list(sent_events)
+                    if event_type in sent_events:
+                        return
+
+                    outbox = self.storage.load_document(
+                        _NOTIFICATION_OUTBOX_FILE,
+                        lambda: {
+                            "schema_version": _NOTIFICATION_OUTBOX_SCHEMA_VERSION,
+                            "events": [],
+                        },
+                    )
+                    if (
+                        outbox.get("schema_version") != _NOTIFICATION_OUTBOX_SCHEMA_VERSION
+                        or not isinstance(outbox.get("events"), list)
+                    ):
+                        raise RuntimeError("Notification outbox has an invalid structure.")
+                    pending = next(
+                        (item for item in outbox["events"] if item.get("id") == event_id),
+                        None,
+                    )
+                    if pending is None:
+                        outbox["events"].append({
+                            "id": event_id,
+                            "job_id": job.id,
+                            "event_type": event_type,
+                            "event": event.to_dict(),
+                            "failed_channels": None,
+                            "attempts": 0,
+                        })
+                        self.storage.save_document(_NOTIFICATION_OUTBOX_FILE, outbox)
+
+                if self._deliver_notification_outbox_event_locked(event_id):
+                    refreshed = self.get_job(job.id)
+                    if refreshed is not None:
+                        job.notification_events = list(refreshed.notification_events)
         except Exception:
-            pass  # notifications must never break the main workflow
+            pass
+
+    def _deliver_notification_outbox_event_locked(self, event_id: str) -> bool:
+        """Deliver one outbox item; caller must hold its notification lock."""
+        if not self.notifier:
+            return False
+        from .notifications import NotificationEvent
+
+        with self._lock, self.storage.transaction():
+            outbox = self.storage.load_document(
+                _NOTIFICATION_OUTBOX_FILE,
+                lambda: {
+                    "schema_version": _NOTIFICATION_OUTBOX_SCHEMA_VERSION,
+                    "events": [],
+                },
+            )
+            if (
+                outbox.get("schema_version") != _NOTIFICATION_OUTBOX_SCHEMA_VERSION
+                or not isinstance(outbox.get("events"), list)
+            ):
+                return False
+            item = next(
+                (entry for entry in outbox["events"] if entry.get("id") == event_id),
+                None,
+            )
+            if item is None:
+                return False
+            jobs_doc = self.storage.load_jobs_strict()
+            raw_job = next(
+                (raw for raw in jobs_doc["jobs"] if raw.get("id") == item.get("job_id")),
+                None,
+            )
+            if raw_job is None:
+                outbox["events"] = [
+                    entry for entry in outbox["events"] if entry.get("id") != event_id
+                ]
+                self.storage.save_document(_NOTIFICATION_OUTBOX_FILE, outbox)
+                return True
+            existing_events = raw_job.get("notification_events")
+            if isinstance(existing_events, list) and item.get("event_type") in existing_events:
+                # A previous process may have committed the job receipt just
+                # before stopping, leaving only the outbox cleanup unfinished.
+                outbox["events"] = [
+                    entry for entry in outbox["events"] if entry.get("id") != event_id
+                ]
+                self.storage.save_document(_NOTIFICATION_OUTBOX_FILE, outbox)
+                return True
+            event_data = item.get("event")
+            if not isinstance(event_data, dict):
+                return False
+            event = NotificationEvent(**event_data)
+            failed_channels = item.get("failed_channels")
+            failed_channels = (
+                [value for value in failed_channels if isinstance(value, str)]
+                if isinstance(failed_channels, list) else None
+            )
+
+        success, next_failed_channels = self._send_notification_event(
+            event, only_channels=failed_channels
+        )
+
+        with self._lock, self.storage.transaction():
+            outbox = self.storage.load_document(
+                _NOTIFICATION_OUTBOX_FILE,
+                lambda: {
+                    "schema_version": _NOTIFICATION_OUTBOX_SCHEMA_VERSION,
+                    "events": [],
+                },
+            )
+            if (
+                outbox.get("schema_version") != _NOTIFICATION_OUTBOX_SCHEMA_VERSION
+                or not isinstance(outbox.get("events"), list)
+            ):
+                return False
+            item = next(
+                (entry for entry in outbox["events"] if entry.get("id") == event_id),
+                None,
+            )
+            if item is None:
+                return False
+
+            if success:
+                jobs_doc = self.storage.load_jobs_strict()
+                raw_job = next(
+                    (raw for raw in jobs_doc["jobs"] if raw.get("id") == item.get("job_id")),
+                    None,
+                )
+                if raw_job is not None:
+                    events = raw_job.get("notification_events")
+                    events = list(events) if isinstance(events, list) else []
+                    if item.get("event_type") not in events:
+                        events.append(item["event_type"])
+                    raw_job["notification_events"] = events
+                    self.storage.save_jobs(jobs_doc)
+                outbox["events"] = [
+                    entry for entry in outbox["events"] if entry.get("id") != event_id
+                ]
+                self.storage.save_document(_NOTIFICATION_OUTBOX_FILE, outbox)
+                return True
+
+            item["attempts"] = int(item.get("attempts", 0)) + 1
+            item["failed_channels"] = next_failed_channels
+            self.storage.save_document(_NOTIFICATION_OUTBOX_FILE, outbox)
+            return False
+
+    def retry_pending_notifications(self, limit: int = 200) -> int:
+        """Retry durable notification events left by failed or interrupted sends."""
+        if not self.notifier or limit < 1:
+            return 0
+        try:
+            with self.storage.transaction():
+                outbox = self.storage.load_document(
+                    _NOTIFICATION_OUTBOX_FILE,
+                    lambda: {
+                        "schema_version": _NOTIFICATION_OUTBOX_SCHEMA_VERSION,
+                        "events": [],
+                    },
+                )
+                if (
+                    outbox.get("schema_version") != _NOTIFICATION_OUTBOX_SCHEMA_VERSION
+                    or not isinstance(outbox.get("events"), list)
+                ):
+                    return 0
+                event_ids = [
+                    item.get("id") for item in outbox["events"][:limit]
+                    if isinstance(item, dict) and isinstance(item.get("id"), str)
+                ]
+        except Exception:
+            return 0
+
+        delivered = 0
+        for event_id in event_ids:
+            try:
+                with self.storage.notification_lock(event_id, blocking=False) as acquired:
+                    if acquired and self._deliver_notification_outbox_event_locked(event_id):
+                        delivered += 1
+            except Exception:
+                continue
+
+        # Move events that remain pending behind entries that have not yet
+        # been attempted in this batch, so a long-lived channel outage cannot
+        # starve later notifications when the per-tick limit is reached.
+        if event_ids:
+            try:
+                attempted = set(event_ids)
+                with self.storage.transaction():
+                    outbox = self.storage.load_document(
+                        _NOTIFICATION_OUTBOX_FILE,
+                        lambda: {
+                            "schema_version": _NOTIFICATION_OUTBOX_SCHEMA_VERSION,
+                            "events": [],
+                        },
+                    )
+                    if (
+                        outbox.get("schema_version") == _NOTIFICATION_OUTBOX_SCHEMA_VERSION
+                        and isinstance(outbox.get("events"), list)
+                    ):
+                        pending = outbox["events"]
+                        outbox["events"] = (
+                            [item for item in pending if item.get("id") not in attempted]
+                            + [item for item in pending if item.get("id") in attempted]
+                        )
+                        self.storage.save_document(_NOTIFICATION_OUTBOX_FILE, outbox)
+            except Exception:
+                pass
+        return delivered
+
+    def notify_status_transition(
+        self,
+        previous_status: str | None,
+        job: JobRecord,
+        output: str = "",
+    ) -> None:
+        """Emit once-only notifications for internal and externally observed run transitions."""
+        if job.run_origin == "external":
+            self._notify_once(
+                "EXTERNAL_RUN_DETECTED",
+                job,
+                f"Detected a notebook run started directly on Kaggle.com: {job.kernel_id} "
+                f"under linked account @{job.username}.",
+            )
+
+        if job.submission_phase == "acknowledged":
+            version = (
+                f" Kaggle version {job.remote_version_after}."
+                if job.remote_version_after else ""
+            )
+            self._notify_once(
+                "PUSHED",
+                job,
+                f"Kaggle accepted the notebook push for {job.kernel_id}.{version} "
+                "Waiting for Kaggle to schedule execution.",
+            )
+
+        if (
+            job.status == JobStatus.UNKNOWN
+            and job.status_uncertain
+            and job.submission_phase == "outcome_unknown"
+        ):
+            self._notify_once(
+                "SUBMISSION_UNKNOWN",
+                job,
+                f"KaggleFleet could not confirm whether the push for {job.kernel_id} "
+                "was accepted. Inspect Kaggle before retrying; this submission will "
+                "not be retried automatically.",
+            )
+
+        if previous_status is None or previous_status == job.status:
+            return
+        if previous_status == JobStatus.DOWNLOADED:
+            return
+
+        messages = {
+            JobStatus.QUEUED: (
+                "KAGGLE_QUEUED",
+                f"Kaggle placed {job.kernel_id} in its execution queue.",
+            ),
+            JobStatus.RUNNING: (
+                "RUNNING",
+                f"Kernel {job.kernel_id} is now running on Kaggle.",
+            ),
+            JobStatus.COMPLETE: (
+                "COMPLETE",
+                f"Kernel {job.kernel_id} finished successfully.",
+            ),
+            JobStatus.ERROR: (
+                "ERROR",
+                f"Kernel {job.kernel_id} failed: {(output or job.error_message or '')[:500]}",
+            ),
+            JobStatus.CANCELLED: (
+                "CANCELLED",
+                f"Kernel {job.kernel_id} was cancelled.",
+            ),
+        }
+        event = messages.get(job.status)
+        if event:
+            self._notify_once(event[0], job, event[1])
+
+    def query_jobs(
+        self,
+        account_id: str | None = None,
+        statuses: list[str] | None = None,
+        search: str | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Return a filtered page of job history and counts before status filtering."""
+        with self._lock:
+            doc = self.storage.load_jobs()
+            jobs = [JobRecord.from_dict(item) for item in doc.get("jobs", [])]
+
+        if account_id:
+            jobs = [job for job in jobs if job.account_id == account_id]
+
+        needle = str(search or "").strip().casefold()
+        if needle:
+            def searchable_text(job: JobRecord) -> str:
+                fields = (
+                    job.id,
+                    job.kernel_id,
+                    job.kernel_slug,
+                    getattr(job, "title", ""),
+                    getattr(job, "username", ""),
+                    job.account_id,
+                    job.error_message,
+                )
+                return " ".join(str(value or "") for value in fields).casefold()
+
+            jobs = [job for job in jobs if needle in searchable_text(job)]
+
+        counts: dict[str, int] = {}
+        for job in jobs:
+            status = str(getattr(job.status, "value", job.status)).upper()
+            counts[status] = counts.get(status, 0) + 1
+
+        if statuses:
+            wanted = {str(status).strip().upper() for status in statuses if str(status).strip()}
+            jobs = [
+                job for job in jobs
+                if str(getattr(job.status, "value", job.status)).upper() in wanted
+            ]
+
+        jobs.sort(key=lambda job: job.created_at or "", reverse=True)
+        offset = max(0, int(offset))
+        limit = max(0, int(limit))
+
+        return {
+            "jobs": jobs[offset:offset + limit],
+            "total": len(jobs),
+            "counts": counts,
+        }
 
     def list_jobs(self, account_id: str | None = None, limit: int = 50) -> list[JobRecord]:
         """List past and current jobs for display, newest first.
@@ -374,12 +781,11 @@ class KaggleRunner:
 
         Kaggle's weekly quota resets at a fixed moment (see
         `config.quota_window`), so only time since the last reset counts.
-        A run's length uses Kaggle log runtime when known (`runtime_seconds`);
-        otherwise it uses the confirmed RUNNING -> observed-end interval, capped
-        at Kaggle's 12 h session limit. A run that finishes between polls can be
-        estimated from log runtime. SUBMITTED/QUEUED wait time is not billed as
-        execution time. GPU and TPU quotas are separate. Only jobs launched
-        through KaggleFleet are counted.
+        A run's length is the execution time from its Kaggle logs when known
+        (`runtime_seconds`); otherwise it is push -> observed end, capped at
+        Kaggle's 12 h session limit, so a hub that was offline when a run
+        finished can no longer bill it for the whole gap. GPU and TPU quotas
+        are separate. Only jobs launched through KaggleFleet are counted.
         """
         from datetime import datetime, timedelta, timezone
 
@@ -398,7 +804,9 @@ class KaggleRunner:
 
         for job in self.list_jobs_strict(limit=10_000):
             u = usage.setdefault(job.account_id, empty_usage())
-            if job.status in (JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING):
+            if job.status in (
+                JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING
+            ):
                 u["active_jobs"] += 1
             kind = accelerator_kind(job)
             if kind is None:
@@ -407,7 +815,9 @@ class KaggleRunner:
             if start is None and job.runtime_seconds is not None:
                 completed = parse(job.completed_at)
                 if completed is not None:
-                    start = completed - timedelta(seconds=max(0.0, float(job.runtime_seconds)))
+                    start = completed - timedelta(
+                        seconds=max(0.0, float(job.runtime_seconds))
+                    )
             if start is None:
                 continue
             if job.runtime_seconds is not None:
@@ -417,7 +827,7 @@ class KaggleRunner:
                     # The hub sees a run end at or after its real end, so a
                     # longer log time belongs to some other run.
                     end = min(end, observed)
-            elif job.status == JobStatus.QUEUED:
+            elif job.status in (JobStatus.SUBMITTED, JobStatus.QUEUED):
                 continue                          # not using quota yet
             else:
                 end = parse(job.completed_at)
@@ -466,6 +876,13 @@ class KaggleRunner:
             account = self.account_manager.get_account(job.account_id)
             if not account:
                 return False
+            if job.run_origin == "external":
+                try:
+                    self._assert_external_run_is_latest(job)
+                except ExternalRunSupersededError:
+                    raise
+                except Exception:
+                    return False
             try:
                 proc = self.account_manager.run_kaggle(
                     account, ["kernels", "logs", job.kernel_id], timeout=60,
@@ -475,6 +892,13 @@ class KaggleRunner:
             if proc.returncode != 0:
                 return False
             logs = proc.stdout or ""
+            if job.run_origin == "external":
+                try:
+                    self._assert_external_run_is_latest(job)
+                except ExternalRunSupersededError:
+                    raise
+                except Exception:
+                    return False
         runtime = runtime_from_logs(logs)
         if runtime is None:
             return False
@@ -508,6 +932,52 @@ class KaggleRunner:
                 return True
         return False
 
+    def _assert_external_run_is_latest(self, job: JobRecord) -> None:
+        """Fail closed unless Kaggle still lists this exact external run as latest."""
+        if job.run_origin != "external" or not job.external_run_key:
+            raise RuntimeError("External run has no verified lastRunTime identity.")
+        account = self.account_manager.get_account(job.account_id)
+        if not account:
+            raise RuntimeError("The linked Kaggle account for this external run is unavailable.")
+        from .external_runs import list_owned_kernels
+
+        rows = list_owned_kernels(self.account_manager, account, page_size=200)
+        current = next((row for row in rows if row["ref"] == job.kernel_id), None)
+        if current is None or current["last_run_time"] != job.external_run_key:
+            raise ExternalRunSupersededError(
+                "A newer Kaggle run may have replaced this external run. "
+                "Refresh the Dashboard to track the latest run before reading logs or outputs."
+            )
+
+    def verify_external_run_identity(self, job_id: str) -> JobRecord:
+        """Verify that an external job still matches the kernel's latest Kaggle run.
+
+        When Kaggle reports a newer lastRunTime, mark the old record uncertain
+        before propagating the error so callers can stop a live log stream.
+        """
+        job = self.get_job(job_id)
+        if job is None:
+            raise ValueError(f"Job '{job_id}' not found")
+        if job.run_origin != "external":
+            return job
+        try:
+            self._assert_external_run_is_latest(job)
+        except ExternalRunSupersededError as exc:
+            self._mark_external_run_superseded(job, str(exc))
+            raise
+        return job
+
+    def _mark_external_run_superseded(self, job: JobRecord, message: str) -> JobRecord:
+        """Mark an external record uncertain when Kaggle no longer exposes its run."""
+        previous = job.status
+        job.status = JobStatus.UNKNOWN
+        job.status_uncertain = True
+        job.error_message = message
+        job.last_checked_at = utc_now_iso()
+        self.save_job(job)
+        self.notify_status_transition(previous, job, output=message)
+        return job
+
     def save_job(self, job: JobRecord) -> None:
         """Persist updated job record to storage."""
         with self._lock, self.storage.transaction():
@@ -517,9 +987,11 @@ class KaggleRunner:
             for idx, item in enumerate(jobs_list):
                 if item.get("id") == job.id:
                     record = job.to_dict()
+                    old_events = item.get("notification_events")
+                    old_events = old_events if isinstance(old_events, list) else []
+                    new_events = job.notification_events or []
                     record["notification_events"] = list(dict.fromkeys(
-                        list(item.get("notification_events") or [])
-                        + list(job.notification_events or [])
+                        old_events + list(new_events)
                     ))
                     job.notification_events = record["notification_events"]
                     if item.get("stopped_at") and not job.stopped_at:
@@ -650,8 +1122,12 @@ class KaggleRunner:
         if any(c["level"] == "error" for c in checks):
             raise PreflightError(checks)
 
-        slug = validate_slug(options.slug) or nb_info.slug
-        title = options.title or nb_info.title
+        title = options.title or options.slug or nb_info.title
+        slug = validate_slug(options.slug) or self.notebook_manager.derive_slug(title)
+        # Persist the resolved pair so staging metadata, JobRecord and later
+        # monitoring all refer to the same Kaggle kernel identity.
+        options.title = title
+        options.slug = slug
         kernel_id = f"{account.username}/{slug}"
 
         job_ts = time.strftime("%Y%m%d_%H%M%S")
@@ -931,10 +1407,22 @@ class KaggleRunner:
                 ).strip()
 
                 # Kaggle can report an explicit rejection while returning 0.
-                rejected = "kernel push error" in output.lower()
+                lower_output = output.casefold()
+                save_kernel_title_rejected = (
+                    proc.returncode != 0
+                    and "400 client error: bad request" in lower_output
+                    and (
+                        "api.kaggle.com/v1/kernels.kernelsapiservice/savekernel"
+                        in lower_output
+                    )
+                    and "title does not resolve to the specified id" in lower_output
+                )
+                rejected = (
+                    "kernel push error" in lower_output
+                    or save_kernel_title_rejected
+                )
 
                 if proc.returncode == 0 and not rejected:
-                    # Push acknowledgement is not proof that execution started.
                     job.status = JobStatus.SUBMITTED
                     job.submitted_at = utc_now_iso()
                     job.started_at = None
@@ -994,15 +1482,7 @@ class KaggleRunner:
                 job.last_log_snippet = job.error_message
 
             self.save_job(job)
-            if job.submission_phase == "acknowledged":
-                version = (f" Kaggle version {job.remote_version_after}."
-                           if job.remote_version_after else "")
-                self._notify_once(
-                    "PUSHED",
-                    job,
-                    f"Kaggle accepted the notebook push for {job.kernel_id}.{version} "
-                    "Waiting for Kaggle to schedule execution.",
-                )
+            self.notify_status_transition(None, job)
             return job
 
     def _verify_controller_source_integrity(
@@ -1116,6 +1596,22 @@ class KaggleRunner:
         account = self.account_manager.get_account(job.account_id)
         if not account:
             return job
+        if job.run_origin == "external":
+            try:
+                self._assert_external_run_is_latest(job)
+            except ExternalRunSupersededError as exc:
+                return self._mark_external_run_superseded(
+                    job,
+                    "Kaggle no longer confirms this external run as the latest version. "
+                    "A newer run may have started; refresh discovery before polling it again. "
+                    f"Details: {exc}",
+                )
+            except Exception as exc:
+                job.last_log_snippet = (
+                    f"External run identity check failed: {type(exc).__name__}"
+                )
+                self.save_job(job)
+                return job
         # `kernels status` always describes the slug's NEWEST version. A finished
         # job, or one whose slug was pushed again since, would take on the status
         # of a different run (a DOWNLOADED job turning RUNNING, an ERROR turning
@@ -1138,6 +1634,26 @@ class KaggleRunner:
                 self.save_job(job)
                 return job
 
+            # The status endpoint describes the latest run for this kernel.
+            # Re-check identity after the request so a newer run started while
+            # the status call was in flight cannot be attributed to this job.
+            if job.run_origin == "external":
+                try:
+                    self._assert_external_run_is_latest(job)
+                except ExternalRunSupersededError as exc:
+                    return self._mark_external_run_superseded(
+                        job,
+                        "A newer Kaggle run replaced this external run while its status "
+                        "was being checked. Refresh discovery to track the new run. "
+                        f"Details: {exc}",
+                    )
+                except Exception as exc:
+                    job.last_log_snippet = (
+                        f"External run identity check failed after status query: {type(exc).__name__}"
+                    )
+                    self.save_job(job)
+                    return job
+
             previous = job.status
             state = kernel_state(output, job.kernel_id)
             if state == JobStatus.COMPLETE:
@@ -1158,42 +1674,19 @@ class KaggleRunner:
                 if not job.completed_at:
                     job.completed_at = utc_now_iso()
 
-            transitions: list[tuple[str, str]] = []
-            if job.status != previous and previous != JobStatus.DOWNLOADED:
-                if job.status == JobStatus.QUEUED:
-                    transitions.append((
-                        "KAGGLE_QUEUED",
-                        f"Kaggle placed {job.kernel_id} in its execution queue.",
-                    ))
-                elif job.status == JobStatus.RUNNING:
-                    transitions.append((
-                        "RUNNING",
-                        f"Kernel {job.kernel_id} is now running on Kaggle.",
-                    ))
-                elif job.status == JobStatus.COMPLETE:
-                    transitions.append(("COMPLETE", f"Kernel {job.kernel_id} finished successfully."))
-                elif job.status == JobStatus.ERROR:
-                    transitions.append(("ERROR", f"Kernel {job.kernel_id} failed: {output[:500]}"))
-                elif job.status == JobStatus.CANCELLED:
-                    transitions.append(("CANCELLED", f"Kernel {job.kernel_id} was cancelled."))
-
             job.last_log_snippet = output
             if job.status in _FINISHED and job.runtime_seconds is None:
-                self._record_runtime(job)
+                try:
+                    self._record_runtime(job)
+                except ExternalRunSupersededError as exc:
+                    return self._mark_external_run_superseded(
+                        job,
+                        "The external run changed while runtime logs were being read. "
+                        "Its status is now uncertain; discover the newer run before "
+                        f"requesting logs or outputs again. Details: {exc}",
+                    )
             self.save_job(job)
-
-            # Recover a missed push acknowledgement event after a process restart.
-            if job.submission_phase == "acknowledged":
-                version = (f" Kaggle version {job.remote_version_after}."
-                           if job.remote_version_after else "")
-                self._notify_once(
-                    "PUSHED",
-                    job,
-                    f"Kaggle accepted the notebook push for {job.kernel_id}.{version} "
-                    "Waiting for Kaggle to schedule execution.",
-                )
-            for event_type, message in transitions:
-                self._notify_once(event_type, job, message)
+            self.notify_status_transition(previous, job, output=output)
 
         except Exception as e:
             job.last_log_snippet = f"Status check error: {e}"
@@ -1217,6 +1710,14 @@ class KaggleRunner:
         account = self.account_manager.get_account(job.account_id)
         if not account:
             raise ValueError(f"Account '{job.account_id}' not found")
+        if job.run_origin == "external":
+            try:
+                self._assert_external_run_is_latest(job)
+            except ExternalRunSupersededError as exc:
+                self._mark_external_run_superseded(job, str(exc))
+                return str(exc)
+            except Exception as exc:
+                return str(exc)
 
         cmd = ["kernels", "logs", job.kernel_id]
         if follow:
@@ -1224,9 +1725,44 @@ class KaggleRunner:
 
         try:
             proc = self.account_manager.run_kaggle(account, cmd, timeout=60)
-            logs = proc.stdout or proc.stderr or ""
-            # Update last snippet
-            lines = logs.strip().splitlines()
+            if job.run_origin == "external":
+                try:
+                    self._assert_external_run_is_latest(job)
+                except ExternalRunSupersededError as exc:
+                    self._mark_external_run_superseded(job, str(exc))
+                    return str(exc)
+                except Exception as exc:
+                    return str(exc)
+
+            stdout = proc.stdout if isinstance(proc.stdout, str) else ""
+            stderr = proc.stderr if isinstance(proc.stderr, str) else ""
+            return_code = getattr(proc, "returncode", 0)
+            if return_code != 0:
+                # A newline-only stdout is truthy and used to hide the useful
+                # Kaggle CLI error in stderr. Treat whitespace as empty and
+                # surface the actual command failure instead of a blank log.
+                detail = stderr.strip() or stdout.strip()
+                message = (
+                    "Error fetching logs: `kaggle kernels logs` exited with "
+                    f"status {return_code}."
+                )
+                return f"{message}\n{detail}" if detail else message
+
+            # Kaggle CLI versions can emit a bare newline on stdout while the
+            # actual payload is in stderr. Prefer non-whitespace stdout, then
+            # non-whitespace stderr. Never return a visually empty one-char log.
+            logs = stdout if stdout.strip() else stderr
+            has_log_output = bool(logs.strip())
+            if not has_log_output:
+                logs = (
+                    "Kaggle has not returned any log lines for this run yet. "
+                    "The run may still be starting, or Kaggle may not have "
+                    "published its notebook logs. Refresh again shortly."
+                )
+
+            # Update last snippet only with actual CLI output, not the
+            # explanatory empty-log message or a command error.
+            lines = logs.strip().splitlines() if has_log_output else []
             if lines:
                 job.last_log_snippet = "\n".join(lines[-10:])
                 if job.status in _FINISHED and job.runtime_seconds is None:
@@ -1235,6 +1771,249 @@ class KaggleRunner:
             return logs
         except Exception as e:
             return f"Error fetching logs: {e}"
+
+    @contextmanager
+    def stream_logs(self, job_id: str) -> Iterator[Any]:
+        """Stream logs for an acknowledged internal version or a guarded external latest run."""
+        job = self.get_job(job_id)
+        if not job:
+            raise ValueError(f"Job '{job_id}' not found")
+
+        if job.remote_version_source == "operator_attestation":
+            raise ValueError(
+                "Live logs are unavailable for a manually attested version."
+            )
+
+        external = job.run_origin == "external"
+        if external:
+            # Kaggle's logs endpoint exposes the latest kernel run, not a
+            # timestamp-pinned historical run. Verify the discovered identity
+            # before opening it and again immediately after process startup.
+            self.verify_external_run_identity(job.id)
+
+        kernel_ref = job.kernel_id
+        if not external and job.remote_version_source == "push_ack":
+            version = self._validated_kernel_version(
+                job.remote_version_after or ""
+            )
+            kernel_ref = f"{job.kernel_id}/{version}"
+
+        account = self.account_manager.get_account(job.account_id)
+        if not account:
+            raise ValueError(f"Account '{job.account_id}' not found")
+
+        command = ["kernels", "logs", kernel_ref, "--follow"]
+        with self.account_manager.stream_kaggle(account, command) as proc:
+            if external:
+                self.verify_external_run_identity(job.id)
+            yield proc
+
+    @staticmethod
+    def _validated_kernel_version(version: str | int) -> str:
+        value = str(version).strip()
+        if not re.fullmatch(r"[1-9][0-9]*", value):
+            raise ValueError("Kaggle kernel version must be a positive integer.")
+        return value
+
+    def list_kernel_output_files(self, job_id: str, version: str | int) -> list[dict[str, Any]]:
+        """List artifacts from an exact internal version or timestamp-bound external latest run."""
+        job = self.get_job(job_id)
+        if not job:
+            raise ValueError(f"Job '{job_id}' not found")
+        external = job.run_origin == "external"
+        if external:
+            expected_selector = f"external-latest:{job.external_run_key or ''}"
+            if not job.external_run_key or str(version) != expected_selector:
+                raise ValueError("External outputs are available only for the discovered latest run.")
+            self._assert_external_run_is_latest(job)
+            kernel_ref = job.kernel_id
+        else:
+            version_value = self._validated_kernel_version(version)
+            if (
+                job.remote_version_source == "push_ack"
+                and job.remote_version_after != version_value
+            ):
+                raise ValueError(
+                    f"Requested version {version_value} does not match recorded run version "
+                    f"{job.remote_version_after}."
+                )
+            kernel_ref = f"{job.kernel_id}/{version_value}"
+
+        account = self.account_manager.get_account(job.account_id)
+        if not account:
+            raise ValueError(f"Account '{job.account_id}' not found")
+
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+        seen_names: set[str] = set()
+        normalized: list[dict[str, Any]] = []
+        max_pages = 1000
+
+        for _page_number in range(max_pages):
+            command = ["kernels", "files", kernel_ref, "--csv", "--page-size", "200"]
+            if page_token:
+                command.extend(["--page-token", page_token])
+            proc = self.account_manager.run_kaggle(account, command, timeout=120)
+            if proc.returncode != 0:
+                detail = (
+                    proc.stderr or proc.stdout
+                    or "Kaggle CLI returned a non-zero exit code."
+                ).strip()
+                raise RuntimeError(f"Could not list output files for {kernel_ref}: {detail}")
+
+            raw_output = proc.stdout or ""
+            token_matches = list(re.finditer(
+                r"(?im)^\s*Next\s+page\s+token:\s*(.*?)\s*$", raw_output,
+            ))
+            if len(token_matches) > 1:
+                raise RuntimeError(
+                    "Kaggle CLI returned more than one pagination token for a single page."
+                )
+            next_token = token_matches[0].group(1).strip() if token_matches else None
+            if token_matches:
+                raw_output = (
+                    raw_output[:token_matches[0].start()]
+                    + raw_output[token_matches[0].end():]
+                )
+
+            try:
+                lines = raw_output.splitlines()
+                header_line = None
+                for index, line in enumerate(lines):
+                    if not line.strip():
+                        continue
+                    candidate_fields = next(csv.reader([line]), [])
+                    candidate_headers = {
+                        re.sub(r"[^a-z0-9]", "", field.lower())
+                        for field in candidate_fields
+                    }
+                    if candidate_headers.intersection({"name", "filename", "file"}):
+                        header_line = index
+                        break
+                if header_line is None:
+                    raise RuntimeError(
+                        "Kaggle CLI CSV listing is missing a recognized filename column."
+                    )
+
+                reader = csv.DictReader(io.StringIO("\n".join(lines[header_line:])))
+                fieldnames = reader.fieldnames or []
+                normalized_headers = {
+                    re.sub(r"[^a-z0-9]", "", name.lower()): name
+                    for name in fieldnames
+                }
+                name_key = next(
+                    (normalized_headers[key] for key in ("name", "filename", "file")
+                     if key in normalized_headers), None,
+                )
+                if name_key is None:
+                    raise RuntimeError(
+                        "Kaggle CLI CSV listing is missing a recognized filename column."
+                    )
+                size_key = next(
+                    (normalized_headers[key] for key in
+                     ("size", "sizebytes", "filesize", "filesizebytes", "totalbytes")
+                     if key in normalized_headers), None,
+                )
+                for item in reader:
+                    name = (item.get(name_key) or "").strip()
+                    if not name:
+                        continue
+                    if Path(name).name != name or "\\" in name or "/" in name:
+                        raise RuntimeError("Kaggle CLI returned an unsafe output filename.")
+                    if name in seen_names:
+                        raise RuntimeError(
+                            f"Kaggle CLI repeated output filename '{name}' across pages."
+                        )
+                    seen_names.add(name)
+                    raw_size = item.get(size_key) if size_key else None
+                    try:
+                        size_value = int(raw_size) if raw_size not in (None, "") else None
+                    except (TypeError, ValueError):
+                        size_value = None
+                    normalized.append({"name": name, "size_bytes": size_value})
+            except (csv.Error, UnicodeError) as exc:
+                raise RuntimeError("Kaggle CLI returned invalid CSV for kernel output files.") from exc
+
+            if not next_token:
+                if external:
+                    self._assert_external_run_is_latest(job)
+                return normalized
+            if next_token in seen_tokens:
+                raise RuntimeError(
+                    "Kaggle CLI repeated a pagination token; output listing was stopped safely."
+                )
+            seen_tokens.add(next_token)
+            page_token = next_token
+
+        raise RuntimeError(
+            f"Kaggle CLI output listing exceeded the safety limit of {max_pages} pages."
+        )
+
+    def download_kernel_output_file(
+        self,
+        job_id: str,
+        remote_name: str,
+        version: str | int,
+        output_dir: str | Path,
+    ) -> str:
+        """Download one ZIP from an exact internal version or guarded external latest run."""
+        job = self.get_job(job_id)
+        if not job:
+            raise ValueError(f"Job '{job_id}' not found")
+        external = job.run_origin == "external"
+        if external:
+            expected_selector = f"external-latest:{job.external_run_key or ''}"
+            if not job.external_run_key or str(version) != expected_selector:
+                raise ValueError("External outputs are available only for the discovered latest run.")
+            version_value = None
+            self._assert_external_run_is_latest(job)
+        else:
+            version_value = self._validated_kernel_version(version)
+            if (
+                job.remote_version_source == "push_ack"
+                and job.remote_version_after != version_value
+            ):
+                raise ValueError(
+                    f"Requested version {version_value} does not match recorded run version "
+                    f"{job.remote_version_after}."
+                )
+
+        name = str(remote_name)
+        if Path(name).name != name or not name or "/" in name or "\\" in name:
+            raise ValueError("remote_name must be a plain file name.")
+        if not name.lower().endswith(".zip"):
+            raise ValueError("Only ZIP output files may be downloaded.")
+        account = self.account_manager.get_account(job.account_id)
+        if not account:
+            raise ValueError(f"Account '{job.account_id}' not found")
+
+        target_dir = Path(output_dir).expanduser().resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        kernel_ref = job.kernel_id if external else f"{job.kernel_id}/{version_value}"
+        pattern = f"^{re.escape(name)}$"
+        proc = self.account_manager.run_kaggle(
+            account,
+            ["kernels", "output", kernel_ref, "-p", str(target_dir), "--file-pattern", pattern],
+            timeout=1800,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "Kaggle CLI returned a non-zero exit code.").strip()
+            raise RuntimeError(f"Could not download {name} from {kernel_ref}: {detail}")
+        result = target_dir / name
+        if external:
+            try:
+                self._assert_external_run_is_latest(job)
+            except Exception:
+                try:
+                    result.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        if result.is_symlink() or not result.is_file():
+            raise RuntimeError(
+                f"Kaggle CLI did not produce the requested ZIP '{name}' for {kernel_ref}."
+            )
+        return str(result)
 
     def download_outputs(
         self,
@@ -1252,10 +2031,17 @@ class KaggleRunner:
                 f"{job.remote_version_after}: the current Kaggle CLI output command "
                 "addresses the latest kernel version, not a pinned version."
             )
+        if job.run_origin == "external":
+            raise ValueError(
+                "Bulk output download is disabled for external runs. Select an exact ZIP "
+                "in the Dashboard; the latest-run timestamp is checked before and after download."
+            )
 
         account = self.account_manager.get_account(job.account_id)
         if not account:
             raise ValueError(f"Account '{job.account_id}' not found")
+        if job.run_origin == "external":
+            self._assert_external_run_is_latest(job)
 
         target_dir = Path(output_dir or self.outputs_dir / job.kernel_slug).resolve()
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -1278,7 +2064,7 @@ class KaggleRunner:
     def stop_job(self, job_id: str, save_outputs: bool = True,
                  save_dir: str | Path | None = None) -> dict[str, Any]:
         """
-        Stop a QUEUED/RUNNING run by deleting its kernel on Kaggle.
+        Stop a SUBMITTED/QUEUED/RUNNING run by deleting its kernel on Kaggle.
 
         Kaggle has no public "cancel run" call (`kaggle kernels` has no cancel
         command, and the SDK's cancel-session call needs a session id that no
@@ -1296,14 +2082,20 @@ class KaggleRunner:
         job = self.get_job(job_id)
         if not job:
             raise ValueError(f"Job '{job_id}' not found")
+        if job.run_origin == "external":
+            raise RuntimeError(
+                "KaggleFleet cannot stop an external run. Stop it from Kaggle.com directly."
+            )
         if job.remote_version_source == "operator_attestation":
             raise ValueError(
                 f"Cannot stop manually reconciled version {job.remote_version_after}: "
                 "kernel deletion is not scoped to an exact Kaggle version."
             )
         if job.status not in STOPPABLE:
-            raise ValueError(f"Job {job.id} is {job.status}; only SUBMITTED, QUEUED or RUNNING runs can be "
-                             "stopped.")
+            raise ValueError(
+                f"Job {job.id} is {job.status}; only SUBMITTED, QUEUED or RUNNING "
+                "runs can be stopped."
+            )
         if self._superseded(job):
             raise ValueError(f"{job.kernel_id} was pushed again after job {job.id}, so the session "
                              "on Kaggle belongs to the newer job. Stop that one instead.")
@@ -1347,7 +2139,10 @@ class KaggleRunner:
             job.error_message = (f"Stopped with `kfleet run stop`: kernel {job.kernel_id} was "
                                  "deleted on Kaggle.")
             self.save_job(job)
-        self._notify_once("CANCELLED", job, f"Kernel {job.kernel_id} was stopped (kernel deleted).")
+        self._notify_once(
+            "CANCELLED", job,
+            f"Kernel {job.kernel_id} was stopped (kernel deleted).",
+        )
         return {"stopped": True, "job": job.to_dict(), "kernel_deleted": job.kernel_id,
                 "saved_outputs": saved, "warnings": warnings}
 

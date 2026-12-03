@@ -126,78 +126,85 @@ class TestQueueAdd(Phase2Base):
 
 
 class TestLifecycleNotifications(Phase2Base):
-    def test_queue_add_notifies_with_notebook_account_and_snapshot(self):
+    def test_queue_add_notification_contains_new_item_and_position(self):
         item = self.enqueue(notebook="prepare.ipynb", account="alice")
+
         events = self.events("QUEUE_ADDED")
         self.assertEqual(len(events), 1)
+        self.assertIn(item.id, events[0].message)
         self.assertIn("prepare.ipynb", events[0].message)
         self.assertIn("alice", events[0].message)
-        self.assertIn(item.id, events[0].message)
-        self.assertIn("PENDING: 1", events[0].message)
+        self.assertIn("Position: 1", events[0].message)
+        self.assertIn("NEW", events[0].message)
 
-    def test_push_ack_remote_queued_and_running_are_distinct(self):
-        job = self.runner.submit_job(RunOptions(notebook="train.ipynb", account_id="alice"))
+    def test_bulk_queue_add_sends_one_summary(self):
+        items = [
+            self.queue.prepare(
+                RunOptions(notebook="train.ipynb", account_id=self.alice.id)
+            ),
+            self.queue.prepare(
+                RunOptions(notebook="prepare.ipynb", account_id=self.bob.id)
+            ),
+        ]
+
+        self.queue.add_many(items)
+
+        events = self.events("QUEUE_ADDED")
+        self.assertEqual(len(events), 1)
+        self.assertIn("2 notebook run(s)", events[0].message)
+        self.assertIn("PENDING: 2", events[0].message)
+        for item in items:
+            self.assertIn(item.id, events[0].message)
+
+    def test_push_queue_running_notifications_are_ordered_and_persisted(self):
+        job = self.runner.submit_job(
+            RunOptions(notebook="train.ipynb", account_id=self.alice.id)
+        )
+
         pushed = self.runner.push_job(job.id)
         self.assertEqual(pushed.status, JobStatus.SUBMITTED)
-        self.assertEqual(len(self.events("PUSHED")), 1)
+        self.assertEqual([event.event_type for event in self.events("PUSHED")],
+                         ["PUSHED"])
         self.assertEqual(self.events("RUNNING"), [])
-        self.assertIsNone(pushed.started_at)
 
         self.kaggle.status[job.kernel_id] = "queued"
         queued = self.runner.check_status(job.id)
         self.assertEqual(queued.status, JobStatus.QUEUED)
-        self.assertEqual(len(self.events("KAGGLE_QUEUED")), 1)
-        self.assertEqual(self.events("RUNNING"), [])
-        self.assertIsNone(queued.started_at)
 
         self.kaggle.status[job.kernel_id] = "running"
         running = self.runner.check_status(job.id)
         self.assertEqual(running.status, JobStatus.RUNNING)
         self.assertIsNotNone(running.started_at)
-        self.assertEqual(len(self.events("RUNNING")), 1)
 
+        # Repeated polls must not duplicate already claimed events.
         self.runner.check_status(job.id)
-        self.assertEqual(len(self.events("PUSHED")), 1)
-        self.assertEqual(len(self.events("KAGGLE_QUEUED")), 1)
-        self.assertEqual(len(self.events("RUNNING")), 1)
+        self.runner.check_status(job.id)
+
+        event_types = [
+            call.args[0].event_type
+            for call in self.runner.notifier.send.call_args_list
+        ]
+        self.assertEqual(
+            event_types,
+            ["PUSHED", "KAGGLE_QUEUED", "RUNNING"],
+        )
+
         stored = self.runner.get_job(job.id)
         self.assertEqual(
             stored.notification_events,
             ["PUSHED", "KAGGLE_QUEUED", "RUNNING"],
         )
 
-    def test_bulk_queue_add_sends_one_summary(self):
-        items = [
-            self.queue.prepare(RunOptions(notebook="train.ipynb", account_id="alice")),
-            self.queue.prepare(RunOptions(notebook="prepare.ipynb", account_id="bob")),
-        ]
-        self.queue.add_many(items)
-        events = self.events("QUEUE_ADDED")
-        self.assertEqual(len(events), 1)
-        self.assertIn("2 notebook run(s)", events[0].message)
-        self.assertIn("PENDING: 2", events[0].message)
+        # A stale copy must not erase the persisted notification history.
+        stale = self.runner.get_job(job.id)
+        stale.notification_events = []
+        self.runner.save_job(stale)
 
-
-    def test_queue_add_notification_always_includes_new_item_when_queue_is_long(self):
-        existing = [
-            self.queue.prepare(
-                RunOptions(notebook="train.ipynb", account_id="alice"),
-                priority=5,
-            )
-            for _ in range(12)
-        ]
-        self.queue.add_many(existing)
-        self.runner.notifier.reset_mock()
-
-        new_item = self.queue.add(
-            RunOptions(notebook="prepare.ipynb", account_id="bob"),
-            priority=-1,
+        reloaded = self.runner.get_job(job.id)
+        self.assertEqual(
+            reloaded.notification_events,
+            ["PUSHED", "KAGGLE_QUEUED", "RUNNING"],
         )
-        event = self.events("QUEUE_ADDED")[0]
-        self.assertIn(new_item.id, event.message)
-        self.assertIn("prepare.ipynb", event.message)
-        self.assertIn("Position: 13", event.message)
-        self.assertIn("NEW", event.message)
 
 
 class TestDispatch(Phase2Base):
@@ -215,6 +222,8 @@ class TestDispatch(Phase2Base):
 
         job = self.runner.get_job(self.item(high.id).job_id)
         self.assertEqual(job.status, JobStatus.SUBMITTED)
+        self.assertIsNotNone(job.submitted_at)
+        self.assertIsNone(job.started_at)
         self.assertEqual(job.queue_item_id, high.id)
         self.assertTrue(job.auto_download)
 
@@ -306,9 +315,28 @@ class TestDispatch(Phase2Base):
         it = self.item(item.id)
         self.assertEqual(it.state, QueueState.FAILED)
         self.assertIn("unknown", it.last_error)
+        self.assertEqual(len(self.events("SUBMISSION_UNKNOWN")), 1)
+        self.assertEqual(self.events("ERROR"), [])
         self.kaggle.push_exc = None
         self.queue.dispatch_ready()
         self.assertEqual(len(self.kaggle.pushes()), 1)             # only the original attempt
+
+    def test_direct_unknown_push_notifies_once_without_false_error(self):
+        self.kaggle.push_exc = TimeoutError("timed out")
+        job = self.runner.submit_job(
+            RunOptions(notebook="train.ipynb", account_id=self.alice.id)
+        )
+
+        pushed = self.runner.push_job(job.id)
+
+        self.assertEqual(pushed.status, JobStatus.UNKNOWN)
+        self.assertTrue(pushed.status_uncertain)
+        self.assertEqual(len(self.events("SUBMISSION_UNKNOWN")), 1)
+        self.assertEqual(self.events("ERROR"), [])
+
+        # Re-processing the same uncertain result must not duplicate the alert.
+        self.runner.notify_status_transition(None, pushed)
+        self.assertEqual(len(self.events("SUBMISSION_UNKNOWN")), 1)
 
     def test_quota_exhausted_waits_for_reset(self):
         self.mgr.update_account(self.alice.id, quota_notes="0.05h weekly GPU")

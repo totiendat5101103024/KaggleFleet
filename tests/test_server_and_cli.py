@@ -152,7 +152,7 @@ class TestCliCommands(unittest.TestCase):
                 code = cli.main(["notebook", "list"])
             self.assertEqual(code, 0)
             self.assertIn("00_test_nb.ipynb", out.getvalue())
-            self.assertIn("Test Pipeline Notebook", out.getvalue())
+            self.assertIn("00_test_nb", out.getvalue())
 
             # notebook inspect
             out = io.StringIO()
@@ -345,7 +345,7 @@ class TestHttpServerAndApi(unittest.TestCase):
         # GET /api/notebooks/:name
         status, data = self._request("/api/notebooks/01_sample.ipynb")
         self.assertEqual(status, 200)
-        self.assertEqual(data["notebook"]["slug"], "nb-01-sample")
+        self.assertEqual(data["notebook"]["slug"], "01-sample")
         self.assertGreaterEqual(len(data["cell_preview"]), 1)
 
     def test_api_runs_lifecycle(self) -> None:
@@ -373,6 +373,8 @@ class TestHttpServerAndApi(unittest.TestCase):
             job = data["job"]
             job_id = job["id"]
             self.assertEqual(job["status"], JobStatus.SUBMITTED)
+            self.assertIsNotNone(job["submitted_at"])
+            self.assertIsNone(job["started_at"])
 
             pushes = [
                 call for call in mock_push.call_args_list

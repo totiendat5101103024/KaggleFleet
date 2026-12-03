@@ -168,16 +168,18 @@ class TestBrowserExperimentFlow(unittest.TestCase):
         self.page.locator('[data-tab="launch"]').click()
         self.page.locator("#f-notebook").wait_for(state="visible")
 
+        expected_notebook = str(self.notebook_path.resolve())
         self.page.wait_for_function(
-            """() => Array.from(document.querySelector("#f-notebook").options)
-                .some(option => option.value === "browser-test.ipynb")"""
+            """(expected) => Array.from(document.querySelector("#f-notebook").options)
+                .some(option => option.value === expected)""",
+            arg=expected_notebook,
         )
         self.page.wait_for_function(
             """() => Array.from(document.querySelector("#f-account").options)
                 .some(option => option.value.length > 0)"""
         )
 
-        self.page.locator("#f-notebook").select_option("browser-test.ipynb")
+        self.page.locator("#f-notebook").select_option(expected_notebook)
         self.page.locator("#f-account").select_option(self.account.id)
 
     def start_preflight(self):

@@ -23,6 +23,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
@@ -35,24 +36,42 @@ from .models import utc_now_iso
 
 # Event types the notification system recognizes.
 NOTIFICATION_EVENTS = (
-    "QUEUE_ADDED", "PUSHED", "KAGGLE_QUEUED", "RUNNING",
+    "QUEUE_ADDED", "PUSHED", "SUBMISSION_UNKNOWN", "EXTERNAL_RUN_DETECTED",
+    "KAGGLE_QUEUED", "RUNNING",
     "COMPLETE", "DOWNLOADED", "ERROR", "CANCELLED", "QUEUE_EMPTY", "TOKEN_INVALID",
     "PIPELINE_DONE", "QUOTA_DIGEST", "RUN_REPORT",
 )
 _LEGACY_DEFAULT_EVENTS = [
     "COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE", "TOKEN_INVALID", "QUOTA_DIGEST",
 ]
-DEFAULT_EVENTS = [
+
+# Exact default list used after lifecycle notifications were introduced,
+# before SUBMISSION_UNKNOWN was added. Only this untouched default is upgraded.
+_PRE_SUBMISSION_UNKNOWN_DEFAULT_EVENTS = [
     "QUEUE_ADDED", "PUSHED", "KAGGLE_QUEUED", "RUNNING",
     "COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE", "TOKEN_INVALID", "QUOTA_DIGEST",
+]
+
+_PRE_EXTERNAL_RUN_DEFAULT_EVENTS = [
+    "QUEUE_ADDED", "PUSHED", "SUBMISSION_UNKNOWN", "KAGGLE_QUEUED", "RUNNING",
+    "COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE", "TOKEN_INVALID", "QUOTA_DIGEST",
+]
+
+DEFAULT_EVENTS = [
+    "QUEUE_ADDED", "PUSHED", "SUBMISSION_UNKNOWN", "EXTERNAL_RUN_DETECTED",
+    "KAGGLE_QUEUED", "RUNNING", "COMPLETE", "ERROR", "CANCELLED",
+    "PIPELINE_DONE", "TOKEN_INVALID", "QUOTA_DIGEST",
 ]
 CHANNELS = ("telegram", "webhook", "command")
 
 _TELEGRAM_LIMIT = 4000          # Telegram rejects messages over 4096 characters
 _HTTP_TIMEOUT = 15
+_TELEGRAM_SEND_RETRY_DELAYS = (1.0, 2.0)
+_TELEGRAM_RETRYABLE_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
 _COMMAND_TIMEOUT = 120
 
-_ICONS = {"QUEUE_ADDED": "🕒", "PUSHED": "📤", "KAGGLE_QUEUED": "⏳", "RUNNING": "▶️",
+_ICONS = {"QUEUE_ADDED": "🕒", "PUSHED": "📤", "SUBMISSION_UNKNOWN": "⚠️", "EXTERNAL_RUN_DETECTED": "🔎",\
+          "KAGGLE_QUEUED": "⏳", "RUNNING": "▶️",
           "COMPLETE": "✅", "DOWNLOADED": "📥", "ERROR": "❌", "CANCELLED": "🚫",
           "QUEUE_EMPTY": "📭", "TOKEN_INVALID": "🔑", "PIPELINE_DONE": "🏁",
           "QUOTA_DIGEST": "📊", "RUN_REPORT": "📝"}
@@ -248,13 +267,29 @@ class Notifier:
     @property
     def enabled_events(self) -> list[str]:
         events = self._cfg.get("events")
-        if events == _LEGACY_DEFAULT_EVENTS:
-            # Upgrade only the old untouched default selection. Custom user
-            # selections remain exactly as configured.
+        if events in (
+            _LEGACY_DEFAULT_EVENTS,
+            _PRE_SUBMISSION_UNKNOWN_DEFAULT_EVENTS,
+            _PRE_EXTERNAL_RUN_DEFAULT_EVENTS,
+        ):
+            # Upgrade only recognized untouched defaults; preserve custom selections.
             self._cfg["events"] = list(DEFAULT_EVENTS)
             self._save()
             return list(DEFAULT_EVENTS)
         return list(events) if isinstance(events, list) else list(DEFAULT_EVENTS)
+
+    def telegram_control_credentials(self) -> tuple[str, str] | None:
+        """Return private Telegram credentials to the in-process control receiver.
+
+        This method is intentionally excluded from ``public_config`` and must
+        never be used for display or logging.
+        """
+        tg = self._cfg.get("telegram") or {}
+        token = str(tg.get("bot_token") or "").strip()
+        chat_id = str(tg.get("chat_id") or "").strip()
+        if not token or not chat_id:
+            return None
+        return token, chat_id
 
     def _secrets(self) -> tuple[str, ...]:
         tg = self._cfg.get("telegram") or {}
@@ -281,25 +316,35 @@ class Notifier:
 
     # -- sending ---------------------------------------------------------------
 
-    def send(self, event: NotificationEvent, force: bool = False) -> list[dict[str, Any]]:
+    def send(
+        self,
+        event: NotificationEvent,
+        force: bool = False,
+        only_channels: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         """
         Send to every channel (if the event type is enabled, or `force`) and
-        to per-run hooks (which filter on their own events). Never raises.
+        to per-run hooks (which filter on their own events). When `only_channels`
+        is supplied, retry only those channels. Never raises.
         """
         results: list[dict[str, Any]] = []
         secrets = self._secrets()
         if force or event.event_type in self.enabled_events:
             tg = self._cfg.get("telegram") or {}
-            if tg.get("bot_token") and tg.get("chat_id"):
+            if (
+                (only_channels is None or "telegram" in only_channels)
+                and tg.get("bot_token") and tg.get("chat_id")
+            ):
                 results.append(self._send_telegram(event, tg["bot_token"], tg["chat_id"], secrets))
             wh = self._cfg.get("webhook") or {}
-            if wh.get("url"):
+            if (only_channels is None or "webhook" in only_channels) and wh.get("url"):
                 results.append(self._send_webhook(event, wh["url"], secrets))
             cmd = self._cfg.get("command") or {}
-            if cmd.get("run"):
+            if (only_channels is None or "command" in only_channels) and cmd.get("run"):
                 results.append(CommandHook(cmd["run"]).send(event, secrets))
         for hook in self.hooks:
-            results.append(hook.send(event, secrets))
+            if only_channels is None or "command" in only_channels:
+                results.append(hook.send(event, secrets))
         return [r for r in results if not r.get("skipped")]
 
     def test(self) -> list[dict[str, Any]]:
@@ -318,18 +363,102 @@ class Notifier:
             return resp.status, resp.read()
 
     @classmethod
+    def _post_telegram_json(cls, url: str, payload: dict[str, Any]) -> tuple[int, bytes]:
+        """Retry transient Telegram transport failures a bounded number of times.
+
+        A connection reset can happen while Telegram is processing a request, so
+        retries are deliberately limited. Durable notification outbox handling
+        remains responsible for retrying after this method gives up.
+        """
+        for attempt in range(len(_TELEGRAM_SEND_RETRY_DELAYS) + 1):
+            try:
+                return cls._post_json(url, payload)
+            except urllib.error.HTTPError as exc:
+                retryable = exc.code in _TELEGRAM_RETRYABLE_HTTP_CODES
+                if not retryable or attempt >= len(_TELEGRAM_SEND_RETRY_DELAYS):
+                    raise
+            except (urllib.error.URLError, OSError):
+                if attempt >= len(_TELEGRAM_SEND_RETRY_DELAYS):
+                    raise
+            time.sleep(_TELEGRAM_SEND_RETRY_DELAYS[attempt])
+        raise RuntimeError("Telegram send failed after bounded retries.")
+
+    @staticmethod
+    def _telegram_transport_error(exc: BaseException) -> str:
+        """Return a useful transport error without exposing a token-bearing URL."""
+        if isinstance(exc, urllib.error.HTTPError):
+            detail = f"HTTP {exc.code}"
+            try:
+                body = exc.read(4096)
+                payload = json.loads(body.decode("utf-8") or "{}")
+                if isinstance(payload, dict) and payload.get("description"):
+                    detail += f": {payload['description']}"
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                pass
+            return detail
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, OSError):
+            detail = f"{type(reason).__name__} (errno={reason.errno})"
+            if reason.strerror:
+                detail += f": {reason.strerror}"
+            return detail
+        return f"{type(reason).__name__}: {reason}"
+
+    @classmethod
     def _send_telegram(cls, event: NotificationEvent, bot_token: str, chat_id: str,
                        secrets: tuple[str, ...]) -> dict[str, Any]:
         """Bot API `sendMessage`. Plain text, so error snippets can't break Markdown parsing."""
         text = redact(event.text(), secrets)[:_TELEGRAM_LIMIT]
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if event.job_id:
+            rows: list[list[dict[str, str]]] = [
+                [
+                    {"text": "📊 Status", "callback_data": f"job:status:{event.job_id}"},
+                    {"text": "📜 Logs", "callback_data": f"job:logs:{event.job_id}"},
+                ]
+            ]
+            if event.event_type in ("COMPLETE", "DOWNLOADED"):
+                rows.append([{"text": "📦 Outputs", "callback_data": f"job:outputs:{event.job_id}"}])
+            candidate_url = str(event.kernel_url or "").strip()
+            parsed = urlparse(candidate_url)
+            if (
+                parsed.scheme == "https"
+                and parsed.hostname in {"kaggle.com", "www.kaggle.com"}
+                and parsed.path.startswith("/code/")
+                and not parsed.username
+                and not parsed.password
+            ):
+                rows.append([{"text": "🌐 Open Kaggle", "url": candidate_url}])
+            dashboard_url = str(os.environ.get("KAGGLE_FLEET_DASHBOARD_URL", "")).strip()
+            dashboard = urlparse(dashboard_url)
+            if (
+                dashboard.scheme == "https"
+                and dashboard.hostname
+                and not dashboard.username
+                and not dashboard.password
+                and not dashboard.query
+                and not dashboard.fragment
+            ):
+                rows.append([{"text": "🖥 Open Dashboard", "url": dashboard_url.rstrip("/")}])
+            rows.append([{"text": "⌂ Main menu", "callback_data": "menu:home"}])
+            if all(len(button.get("callback_data", "").encode("utf-8")) <= 64 for row in rows for button in row):
+                payload["reply_markup"] = {"inline_keyboard": rows}
         try:
-            _, body = cls._post_json(f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                                     {"chat_id": chat_id, "text": text,
-                                      "disable_web_page_preview": True})
-            ok = bool(json.loads(body.decode() or "{}").get("ok", True))
-            return {"channel": "telegram", "ok": ok}
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            return {"channel": "telegram", "ok": False, "error": redact(str(exc), secrets)}
+            _, body = cls._post_telegram_json(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage", payload
+            )
+            result = json.loads(body.decode("utf-8") or "{}")
+            if isinstance(result, dict) and result.get("ok") is False:
+                description = redact(str(result.get("description") or "Telegram API rejected sendMessage."), secrets)
+                return {"channel": "telegram", "ok": False, "error": description}
+            return {"channel": "telegram", "ok": True}
+        except (urllib.error.URLError, OSError, ValueError, RuntimeError) as exc:
+            detail = cls._telegram_transport_error(exc) if not isinstance(exc, ValueError) else str(exc)
+            return {"channel": "telegram", "ok": False, "error": redact(detail, secrets)}
 
     @classmethod
     def _send_webhook(cls, event: NotificationEvent, url: str,

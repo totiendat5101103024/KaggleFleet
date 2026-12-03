@@ -14,10 +14,11 @@ from urllib.parse import parse_qs
 
 from .. import __version__, config
 from ..account_manager import AccountManager
-from ..models import JobStatus, RunOptions
-from ..notebook_manager import NotebookManager
 from ..kaggle_runner import KaggleRunner, PreflightError, empty_usage, quota_info
-from ..notebook_manager import validate_params
+from ..models import JobStatus, RunOptions
+from ..monitor import LiveMonitor, MonitorStatusProvider
+from ..notebook_manager import NotebookManager, validate_params
+from ..output_manager import OutputAdapter, OutputError, ZipOutputManager
 from ..preflight import PreflightChecker
 from ..registry import NotebookRegistry, RegistryError
 from ..run_controller import (
@@ -62,6 +63,8 @@ class ApiDispatcher:
         runner: KaggleRunner | None = None,
         storage: StorageEngine | None = None,
         allow_command_config: bool = True,
+        output_adapter: OutputAdapter | None = None,
+        status_provider: MonitorStatusProvider | None = None,
     ) -> None:
         # Configuring the shell-command notification channel runs commands on
         # this machine, so it is refused when the panel listens beyond loopback.
@@ -90,6 +93,10 @@ class ApiDispatcher:
             source_manager=self.source_manager,
             preflight=self.preflight,
         )
+        self.output_manager = ZipOutputManager(
+            runner=self.runner, storage=self.storage, adapter=output_adapter
+        )
+        self.monitor = LiveMonitor(self.runner, status_provider=status_provider)
 
     def dispatch(
         self,
@@ -116,7 +123,7 @@ class ApiDispatcher:
                 return self._handle_accounts(method, clean_path[2:], query, body_data or {})
 
             elif resource == "notebooks":
-                return self._handle_notebooks(method, clean_path[2:], query)
+                return self._handle_notebooks(method, clean_path[2:], query, body_data or {})
 
             elif resource == "registry":
                 return self._handle_registry(method, clean_path[2:], query, body_data or {})
@@ -235,6 +242,7 @@ class ApiDispatcher:
                 for a in accounts:
                     d = self._public(a)
                     d["usage"] = usage.get(a.id, empty_usage())
+                    d["quota_actual"] = self.account_manager.get_actual_quota(a.id)
                     out.append(d)
                 return 200, {
                     "accounts": out,
@@ -331,6 +339,19 @@ class ApiDispatcher:
 
         acc_id = sub_path[0]
 
+        # POST /api/accounts/:id/quota/refresh
+        if len(sub_path) == 3 and sub_path[1:] == ["quota", "refresh"]:
+            if method != "POST":
+                return 405, {"error": "Method Not Allowed"}
+            acc = self.account_manager.get_account(acc_id)
+            if not acc:
+                return 404, {"error": f"Account '{acc_id}' not found"}
+            return 200, {
+                "quota_actual": self.account_manager.get_actual_quota(
+                    acc.id, force_refresh=True
+                )
+            }
+
         # DELETE /api/accounts/:id
         if len(sub_path) == 1 and method == "DELETE":
             ok = self.account_manager.delete_account(acc_id)
@@ -379,7 +400,39 @@ class ApiDispatcher:
         method: str,
         sub_path: list[str],
         query: dict[str, list[str]],
+        body: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]]:
+        body = body or {}
+
+        # POST /api/notebooks/directory: change and persist the discovery root.
+        if sub_path == ["directory"]:
+            if method != "POST":
+                return 405, {"error": "Method Not Allowed"}
+            raw_path = body.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return 400, {"error": "Missing or invalid 'path' parameter"}
+            try:
+                candidate = Path(raw_path.strip()).expanduser().resolve(strict=True)
+            except (OSError, RuntimeError, ValueError):
+                return 400, {"error": "Notebook directory does not exist or cannot be resolved"}
+            if not candidate.is_dir():
+                return 400, {"error": "The selected notebook path is not a directory"}
+            try:
+                self.storage._atomic_write(
+                    self.storage.base_dir / "notebooks_dir.json",
+                    {"path": str(candidate)},
+                    mode=0o600,
+                )
+            except Exception as exc:
+                return 500, {"error": f"Could not save notebook directory ({type(exc).__name__})"}
+            self.notebook_manager.set_notebooks_dir(candidate)
+            notebooks = self.notebook_manager.list_notebooks()
+            return 200, {
+                "notebooks": [n.to_dict() for n in notebooks],
+                "directory": str(candidate),
+                "count": len(notebooks),
+            }
+
         if method != "GET":
             return 405, {"error": "Method Not Allowed"}
 
@@ -1172,17 +1225,53 @@ class ApiDispatcher:
         if not sub_path:
             if method == "GET":
                 limit_str = query.get("limit", ["50"])[0]
-                limit = int(limit_str) if limit_str.isdigit() else 50
-                acc_filter = query.get("account", [None])[0]
-                jobs = self.runner.list_jobs(account_id=acc_filter, limit=limit)
+                try:
+                    limit = max(1, min(int(limit_str), 500))
+                except (TypeError, ValueError):
+                    limit = 50
+
+                offset_str = query.get("offset", ["0"])[0]
+                try:
+                    offset = max(0, int(offset_str))
+                except (TypeError, ValueError):
+                    offset = 0
+
+                acc_filter = (query.get("account", [None])[0] or "").strip() or None
+                statuses = [
+                    status.strip().upper()
+                    for value in query.get("status", [])
+                    for status in value.split(",")
+                    if status.strip()
+                ]
+                search = query.get("q", [""])[0]
+
+                page = self.runner.query_jobs(
+                    account_id=acc_filter,
+                    statuses=statuses or None,
+                    search=search,
+                    offset=offset,
+                    limit=limit,
+                )
+
                 out = []
-                for j in jobs:
+                for j in page["jobs"]:
                     d = j.to_dict()
                     # From the stored log snippet only; no Kaggle call.
                     d["progress"] = (parse_progress(j.last_log_snippet)
-                                     if j.status in (JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING) else None)
+                                     if j.status in (
+                                         JobStatus.SUBMITTED,
+                                         JobStatus.QUEUED,
+                                         JobStatus.RUNNING,
+                                     ) else None)
                     out.append(d)
-                return 200, {"jobs": out}
+
+                return 200, {
+                    "jobs": out,
+                    "total": page["total"],
+                    "offset": offset,
+                    "limit": limit,
+                    "counts": page["counts"],
+                }
 
             elif method == "POST":
                 return 410, {
@@ -1207,9 +1296,18 @@ class ApiDispatcher:
                 return 404, {"error": f"Job '{job_id}' not found"}
 
             if (job.status != JobStatus.UNKNOWN and not job.status_uncertain
-                    and (refresh or job.status in [JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING])):
+                    and (refresh or job.status in [
+                        JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING
+                    ])):
                 try:
-                    job = self.runner.check_status(job_id)
+                    # Preserve MCP/account routing instead of bypassing it with
+                    # a direct Kaggle CLI poll.
+                    provider = self.monitor.status_provider
+                    job = (
+                        provider.check_status(job_id)
+                        if provider is not None
+                        else self.runner.check_status(job_id)
+                    )
                 except Exception:
                     pass
 
@@ -1253,9 +1351,18 @@ class ApiDispatcher:
             if body.get("confirm") is not True:
                 return 400, {"error": "Stopping deletes the kernel on Kaggle (with its earlier "
                                       "versions and their outputs). Send \"confirm\": true."}
-            from ..scheduler import stop_run
-            if not self.runner.get_job(job_id):
+            job = self.runner.get_job(job_id)
+            if not job:
                 return 404, {"error": f"Job '{job_id}' not found"}
+            if job.run_origin == "external":
+                return 409, {
+                    "error": (
+                        "KaggleFleet cannot stop an external run because its stop command "
+                        "would delete the member's kernel and earlier versions. Stop it "
+                        "directly on Kaggle.com instead."
+                    )
+                }
+            from ..scheduler import stop_run
             try:
                 result = stop_run(self.runner, job_id,
                                   save_outputs=body.get("save_outputs", True) is not False)
@@ -1263,20 +1370,57 @@ class ApiDispatcher:
                 return 502, {"error": str(e)}
             return 200, {"success": True, **result}
 
+        # GET /api/runs/:id/monitor
+        if len(sub_path) == 2 and sub_path[1] == "monitor":
+            if method != "GET":
+                return 405, {"error": "Method Not Allowed"}
+            try:
+                snapshot = self.monitor.poll(job_id)
+            except Exception as exc:
+                return 400, {"error": f"Monitor failed: {exc}"}
+            return 200, {"snapshot": snapshot.to_dict()}
+
+        # GET /api/runs/:id/outputs[?version=N]
+        if len(sub_path) == 2 and sub_path[1] == "outputs":
+            if method != "GET":
+                return 405, {"error": "Method Not Allowed"}
+            requested_version = query.get("version", [None])[0]
+            try:
+                listing = self.output_manager.list_outputs(job_id, version=requested_version)
+            except OutputError as exc:
+                return 409, {"error": str(exc)}
+            return 200, listing
+
+        # POST /api/runs/:id/download-zip
+        if len(sub_path) == 2 and sub_path[1] == "download-zip":
+            if method != "POST":
+                return 405, {"error": "Method Not Allowed"}
+            zip_name = (body.get("zip") or "").strip()
+            destination = (body.get("destination") or "").strip()
+            if not zip_name or not destination:
+                return 400, {"error": "Both 'zip' and 'destination' are required"}
+            try:
+                result = self.output_manager.download_zip(
+                    job_id,
+                    zip_name,
+                    destination,
+                    overwrite=bool(body.get("overwrite", False)),
+                    version=body.get("version"),
+                )
+            except OutputError as exc:
+                return 400, {"error": str(exc)}
+            return (200 if result.get("success") else 409), result
+
         # POST /api/runs/:id/download
         if len(sub_path) == 2 and sub_path[1] == "download":
             if method != "POST":
                 return 405, {"error": "Method Not Allowed"}
-            custom_dir = body.get("output_path") if body else None
-            try:
-                out_dir = self.runner.download_outputs(job_id, output_dir=custom_dir)
-                job = self.runner.get_job(job_id)
-                return 200, {
-                    "success": True,
-                    "output_dir": out_dir,
-                    "job": job.to_dict() if job else None,
-                }
-            except Exception as e:
-                return 500, {"error": f"Download failed: {e}"}
+            return 410, {
+                "error": (
+                    "Bulk output download is disabled in the REST API. Use /outputs "
+                    "with an exact version, select one ZIP, then use /download-zip."
+                ),
+                "zip_only": True,
+            }
 
         return 404, {"error": "Endpoint Not Found"}

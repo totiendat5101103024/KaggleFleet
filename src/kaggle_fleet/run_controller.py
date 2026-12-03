@@ -216,23 +216,37 @@ class SaveAndRunAllController:
                     f"1 and {config.KAGGLE_SESSION_LIMIT_SECONDS}."
                 )
 
+        requested_slug = slug
+        if requested_slug is None and title:
+            requested_slug = self.runner.notebook_manager.derive_slug(title)
+
         report = self.preflight.run(
             notebook_ref,
             account_id=account_id,
             source_mode=source_mode,
             accelerator=accelerator,
             dataset_sources=dataset_sources,
-            slug=slug,
+            slug=requested_slug,
         )
+
+        if report.local_path and report.source_mode != SourceMode.KAGGLE_REMOTE:
+            source_info, _ = self.runner.notebook_manager.inspect_notebook(report.local_path)
+            default_title = source_info.title
+        else:
+            default_title = (
+                report.kernel_id.rsplit("/", 1)[-1]
+                if report.kernel_id else "kaggle-notebook"
+            )
+        # A custom slug without a title becomes its own title. Otherwise use
+        # the filename stem, unless the user explicitly supplied a title.
+        effective_title = title or (slug if slug else default_title)
+        effective_slug = requested_slug or self.runner.notebook_manager.derive_slug(effective_title)
 
         options = RunOptions(
             notebook=report.local_path or "",
             account_id=report.account_id,
-            title=title,
-            slug=slug or (
-                report.kernel_id.rsplit("/", 1)[-1]
-                if report.kernel_id else None
-            ),
+            title=effective_title,
+            slug=effective_slug,
             accelerator=report.accelerator,
             enable_gpu=report.accelerator != "None",
             enable_tpu=report.accelerator.startswith("Tpu"),
@@ -278,6 +292,8 @@ class SaveAndRunAllController:
                 "no_code",
                 "large_outputs",
                 "params_invalid",
+                "kernel_identity_mismatch",
+                "slug_collision",
             }
             for item in runner_checks:
                 if item.get("code") not in relevant_codes:
@@ -813,13 +829,13 @@ class SaveAndRunAllController:
         acknowledgement: str,
         note: str,
     ) -> dict[str, Any]:
-        """Release an orphan reservation only after explicit operator attestation.
+        """Release a reservation after a verified no-submission outcome.
 
-        This method does not query Kaggle and must only be used after the
-        operator has independently inspected the exact kernel's run/version
-        history and verified that the ambiguous submission was not created.
-        If a matching local job is still active/uncertain, the reservation is
-        not released. A confirmation is never returned to `pending` or reusable.
+        Supports the original orphan-recovery flow and one narrow legacy case:
+        a consumed confirmation whose linked UNKNOWN job contains the exact
+        Kaggle SaveKernel HTTP 400 title/slug rejection response.
+
+        This method never queries Kaggle and never makes a new submission.
         """
         if acknowledgement != NOT_SUBMITTED_ACKNOWLEDGEMENT:
             raise ControllerError(
@@ -855,20 +871,126 @@ class SaveAndRunAllController:
                     raise ControllerError(
                         f"Confirmation '{confirmation_id}' not found."
                     )
-                if (
-                    record.get("status") != "submitting"
-                    or record.get("recovery_required") is not True
-                ):
+
+                legacy_recovery = (
+                    record.get("status") == "submitting"
+                    and record.get("recovery_required") is True
+                )
+                consumed_candidate = (
+                    record.get("status") == "consumed"
+                    and record.get("outcome_uncertain") is True
+                    and record.get("submission_phase") == "push_invoked"
+                )
+                if not legacy_recovery and not consumed_candidate:
                     raise ControllerError(
                         "Only a submitting confirmation marked recovery_required "
-                        "can be manually reconciled."
+                        "or a consumed confirmation with a verifiable SaveKernel "
+                        "HTTP 400 rejection can be manually reconciled."
                     )
 
-                # Even a manual no-run attestation must not override a local
-                # active/UNKNOWN job for the same target. That job is a stronger
-                # independent fence and requires normal status reconciliation.
                 jobs_doc = self.storage.load_jobs_strict()
-                for raw_job in jobs_doc.get("jobs", []):
+                jobs = list(jobs_doc.get("jobs", []))
+                rejected_job = None
+                rejected_job_index = None
+
+                if consumed_candidate:
+                    linked_job_id = record.get("job_id")
+                    if not isinstance(linked_job_id, str) or not linked_job_id:
+                        raise ControllerError(
+                            "Consumed confirmation has no linked local job."
+                        )
+
+                    rejected_job_index = next(
+                        (
+                            index for index, raw in enumerate(jobs)
+                            if raw.get("id") == linked_job_id
+                        ),
+                        None,
+                    )
+                    if rejected_job_index is None:
+                        raise ControllerError(
+                            "The linked local job is missing; rejection evidence "
+                            "cannot be verified."
+                        )
+
+                    rejected_job = JobRecord.from_dict(
+                        jobs[rejected_job_index]
+                    )
+                    log_text = rejected_job.last_log_snippet or ""
+                    log_lower = log_text.casefold()
+
+                    exact_rejection_evidence = (
+                        "400 client error: bad request" in log_lower
+                        and (
+                            "api.kaggle.com/v1/kernels.kernelsapiservice/savekernel"
+                            in log_lower
+                        )
+                        and "title does not resolve to the specified id" in log_lower
+                    )
+                    expected_job_state = (
+                        (
+                            rejected_job.status == "UNKNOWN"
+                            and rejected_job.status_uncertain is True
+                            and rejected_job.submission_phase == "outcome_unknown"
+                        )
+                        or (
+                            rejected_job.status == "ERROR"
+                            and rejected_job.status_uncertain is False
+                            and rejected_job.submission_phase == "rejected"
+                        )
+                    )
+                    same_target = self._same_target(
+                        record,
+                        {
+                            "notebook_id": rejected_job.notebook_id,
+                            "kernel_id": rejected_job.kernel_id,
+                        },
+                    )
+                    same_account = (
+                        not record.get("account_id")
+                        or rejected_job.account_id == record.get("account_id")
+                    )
+
+                    if not (
+                        rejected_job.id == linked_job_id
+                        and rejected_job.reservation_id == confirmation_id
+                        and same_target
+                        and same_account
+                        and expected_job_state
+                        and rejected_job.push_invoked_at is not None
+                        and rejected_job.exit_code not in (None, 0)
+                        and rejected_job.remote_version_after is None
+                        and rejected_job.remote_version_source is None
+                        and exact_rejection_evidence
+                    ):
+                        raise ControllerError(
+                            "The linked job does not contain the exact, verifiable "
+                            "Kaggle SaveKernel HTTP 400 title/slug rejection evidence. "
+                            "The uncertain outcome remains fenced."
+                        )
+
+                    # Normalize the old misclassified UNKNOWN job to a definite
+                    # rejection. Preserve the original Kaggle response in the log.
+                    rejected_job.status = "ERROR"
+                    rejected_job.status_uncertain = False
+                    rejected_job.submission_phase = "rejected"
+                    rejected_job.completed_at = utc_now_iso()
+                    rejected_job.error_message = (
+                        "Kaggle explicitly rejected SaveKernel with HTTP 400: "
+                        "the notebook title does not resolve to the specified "
+                        "kernel id. Correct the title/slug before a new preflight."
+                    )
+                    jobs[rejected_job_index] = rejected_job.to_dict()
+
+                # A different active/uncertain job for this target remains a
+                # separate fence, even when the linked job has rejection proof.
+                for raw_job in jobs:
+                    if (
+                        rejected_job is not None
+                        and raw_job.get("id") == rejected_job.id
+                    ):
+                        continue
+
                     job = JobRecord.from_dict(raw_job)
                     identity = {
                         "notebook_id": job.notebook_id,
@@ -884,18 +1006,36 @@ class SaveAndRunAllController:
                         )
 
                 resolved_at = utc_now_iso()
+
+                if rejected_job is not None:
+                    jobs_doc["jobs"] = jobs
+                    self.storage.save_jobs(jobs_doc)
+
+                method = (
+                    "kaggle_save_kernel_http_400_evidence"
+                    if rejected_job is not None
+                    else "operator_attestation"
+                )
+                manual_reconciliation = {
+                    "resolution": "not_submitted",
+                    "method": method,
+                    "acknowledgement": NOT_SUBMITTED_ACKNOWLEDGEMENT,
+                    "note": clean_note,
+                    "resolved_at": resolved_at,
+                }
+                if rejected_job is not None:
+                    manual_reconciliation["job_id"] = rejected_job.id
+                    manual_reconciliation["evidence"] = (
+                        "HTTP 400 from Kaggle KernelsApiService/SaveKernel; "
+                        "title does not resolve to the specified id."
+                    )
+
                 record.update({
                     "status": "reconciled_not_submitted",
                     "recovery_required": False,
                     "outcome_uncertain": False,
                     "submission_phase": "manually_reconciled_not_submitted",
-                    "manual_reconciliation": {
-                        "resolution": "not_submitted",
-                        "method": "operator_attestation",
-                        "acknowledgement": NOT_SUBMITTED_ACKNOWLEDGEMENT,
-                        "note": clean_note,
-                        "resolved_at": resolved_at,
-                    },
+                    "manual_reconciliation": manual_reconciliation,
                     "updated_at": resolved_at,
                 })
                 self.storage.save_pending_runs(pending_doc)

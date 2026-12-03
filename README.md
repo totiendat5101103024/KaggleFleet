@@ -1,13 +1,13 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/towhaEL/KaggleFleet/main/docs/images/banner.png"
+  <img src="https://raw.githubusercontent.com/totiendat5101103024/KaggleFleet/main/docs/images/banner.png"
        alt="KaggleFleet: run local Jupyter notebooks on Kaggle GPUs across your research team's own accounts" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/kaggle-fleet/"><img src="https://img.shields.io/pypi/v/kaggle-fleet?color=6d5dfc" alt="PyPI version"></a>
-  <a href="https://pypi.org/project/kaggle-fleet/"><img src="https://img.shields.io/pypi/pyversions/kaggle-fleet" alt="Python versions"></a>
-  <a href="https://github.com/towhaEL/KaggleFleet/actions/workflows/ci.yml"><img src="https://github.com/towhaEL/KaggleFleet/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/towhaEL/KaggleFleet/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
+  <a href="https://github.com/totiendat5101103024/KaggleFleet/releases/latest"><img src="https://img.shields.io/github/v/release/totiendat5101103024/KaggleFleet?display_name=tag" alt="Latest GitHub release"></a>
+  <img src="https://img.shields.io/badge/Python-3.9%2B-blue" alt="Python 3.9 or newer">
+  <a href="https://github.com/totiendat5101103024/KaggleFleet/actions/workflows/ci.yml"><img src="https://github.com/totiendat5101103024/KaggleFleet/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/totiendat5101103024/KaggleFleet/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL-lightgrey" alt="Linux, macOS, WSL">
 </p>
 
@@ -21,16 +21,16 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#web-panel">Web panel</a> ·
   <a href="#using-kagglefleet-from-ai-agents-and-scripts">AI agents</a> ·
-  <a href="https://github.com/towhaEL/KaggleFleet/blob/main/CHANGELOG.md">Changelog</a>
+  <a href="https://github.com/totiendat5101103024/KaggleFleet/blob/main/CHANGELOG.md">Changelog</a>
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/towhaEL/KaggleFleet/main/docs/images/demo.gif"
+  <img src="https://raw.githubusercontent.com/totiendat5101103024/KaggleFleet/main/docs/images/demo.gif"
        alt="Terminal demo: list accounts and notebooks, push a notebook to a co-author's account, check status and logs, download the outputs" width="860">
 </p>
 
 ```bash
-pipx install kaggle-fleet
+pipx install "git+https://github.com/totiendat5101103024/KaggleFleet.git"
 kfleet account login --label "Me"
 kfleet run push train.ipynb --watch      # runs on a Kaggle GPU, downloads outputs when done
 ```
@@ -45,12 +45,12 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 - **One machine, many co-author accounts.** Each Kaggle account lives in its own credential sandbox, so runs can go to different accounts at the same time without leaking into each other.
 - **Push, watch, collect.** Pick an account and accelerator (T4, P100, TPU or CPU), push, follow status and logs, and download the outputs when the run finishes.
 - **A web panel for the team.** Accounts, approximate GPU hours used per account this week, live job status, logs, and one-click launches.
-- **Built for AI agents.** Every CLI command has `--json` output and meaningful exit codes, and [`AGENTS.md`](https://github.com/towhaEL/KaggleFleet/blob/main/AGENTS.md) documents the workflow for coding agents.
+- **Built for AI agents.** Every CLI command has `--json` output and meaningful exit codes, and [`AGENTS.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/AGENTS.md) documents the workflow for coding agents.
 - **No runtime dependencies** besides the official `kaggle` CLI. The tool itself is pure Python standard library.
 
 | Accounts | Jobs |
 |---|---|
-| ![Accounts view](https://raw.githubusercontent.com/towhaEL/KaggleFleet/main/docs/images/panel-accounts.png) | ![Jobs view](https://raw.githubusercontent.com/towhaEL/KaggleFleet/main/docs/images/panel-jobs.png) |
+| ![Accounts view](https://raw.githubusercontent.com/totiendat5101103024/KaggleFleet/main/docs/images/panel-accounts.png) | ![Jobs view](https://raw.githubusercontent.com/totiendat5101103024/KaggleFleet/main/docs/images/panel-jobs.png) |
 
 > [!IMPORTANT]
 > KaggleFleet is for **teams of real people**, each using **their own** Kaggle account with their consent
@@ -84,12 +84,12 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 You need Python 3.9 or newer on **Linux or macOS**. On Windows, use WSL.
 
 ```bash
-pipx install kaggle-fleet          # recommended: isolated, puts `kfleet` on your PATH
+pipx install "git+https://github.com/totiendat5101103024/KaggleFleet.git"  # recommended: isolated, puts `kfleet` on your PATH
 # or
-pip install kaggle-fleet
+pip install "git+https://github.com/totiendat5101103024/KaggleFleet.git"
 ```
 
-To try the latest unreleased code: `pipx install git+https://github.com/towhaEL/KaggleFleet.git`.
+To pin a release, append `@v0.6.0` to the Git URL, for example `pipx install "git+https://github.com/totiendat5101103024/KaggleFleet.git@v0.6.0"`.
 
 This installs two commands, `kfleet` and its longer alias `kaggle-fleet`, and pulls in the official `kaggle` CLI.
 Browser sign-in (`kfleet account login`) requires Kaggle CLI 2.x. API-key accounts work with 1.7 and newer.
@@ -110,7 +110,7 @@ kfleet notebook list               # see what KaggleFleet found
 kfleet run push train.ipynb --watch
 ```
 
-To try it on something small first, push [`examples/hello_gpu.ipynb`](https://github.com/towhaEL/KaggleFleet/blob/main/examples/hello_gpu.ipynb), which reports the GPU it got.
+To try it on something small first, push [`examples/hello_gpu.ipynb`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/examples/hello_gpu.ipynb), which reports the GPU it got.
 
 With `--watch`, KaggleFleet polls the run until it finishes and then downloads the kernel's
 output files to `./outputs/<kernel-slug>/`. Without it, the push returns right away and you can
@@ -261,6 +261,15 @@ Only one worker runs per state directory. `kfleet serve` runs the same loop insi
 (`--no-worker` turns that off) unless a separate `kfleet worker` is already running.
 `kfleet doctor` and `GET /api/status` report whether a worker is alive.
 
+**Runs started directly on Kaggle.com are also discovered.** Every 2 minutes, the worker checks the
+latest kernels owned by each enabled, valid linked account (`kaggle kernels list --mine`). When a
+kernel's `lastRunTime` changes, KaggleFleet imports that run into the Dashboard and sends
+`EXTERNAL_RUN_DETECTED`; normal `KAGGLE_QUEUED`, `RUNNING`, `COMPLETE`, `ERROR` or `CANCELLED`
+notifications follow as status is polled. Runs started by KaggleFleet remain tracked through their
+existing push/MCP path. The two origins are labelled separately in the run table. The first scan
+seeds old history and imports only recent runs it can confirm, so it does not create notifications
+for an entire account history. A worker must be running for discovery and notifications.
+
 The **queue** holds runs to start later. Queuing uses no quota; the worker pushes each item when its
 dependencies have finished and its account has a free session (Kaggle allows 2 per account):
 
@@ -378,14 +387,14 @@ from other accounts come through a dataset bridge (`"bridge": false` turns that 
 
 ## Notifications
 
-KaggleFleet can report queue and run lifecycle changes through Telegram, a webhook (Slack, Discord or
+KaggleFleet reports queue and run lifecycle changes through Telegram, a webhook (Slack, Discord or
 anything that accepts JSON) or a local shell command:
 
 ```bash
 kfleet notify telegram --chat-id 123456789     # asks for the bot token without echoing it
 kfleet notify webhook https://hooks.slack.com/services/...
 kfleet notify command 'notify-send "KaggleFleet" "$KFLEET_MESSAGE"'
-kfleet notify events QUEUE_ADDED PUSHED KAGGLE_QUEUED RUNNING COMPLETE ERROR CANCELLED DOWNLOADED
+kfleet notify events QUEUE_ADDED PUSHED SUBMISSION_UNKNOWN KAGGLE_QUEUED RUNNING COMPLETE ERROR CANCELLED DOWNLOADED
 kfleet notify test
 kfleet notify status                            # secrets are never shown
 ```
@@ -394,15 +403,28 @@ Settings are stored in `~/.kaggle_fleet/notifications.json` (mode `0600`). For T
 set `KAGGLE_FLEET_TELEGRAM_BOT_TOKEN` and `KAGGLE_FLEET_TELEGRAM_CHAT_ID`. Credentials that appear in
 error text are masked before a message is sent.
 
-The lifecycle events are:
-- `QUEUE_ADDED`: a notebook entered KaggleFleet Queue; the message includes the pending queue snapshot, position, account and queue counts.
-- `PUSHED`: Kaggle accepted the notebook push. This is an acknowledgement only; execution may not have started.
-- `KAGGLE_QUEUED`: a status poll confirmed that Kaggle is waiting to schedule the kernel.
-- `RUNNING`: a status poll confirmed that execution has started on Kaggle.
-- `COMPLETE`, `ERROR` and `CANCELLED`: the terminal state was observed.
+When Telegram is configured, `kfleet serve` also starts a private-chat-only Telegram Control Center.
+Send `/start` to the bot to open its inline-button menu. It can show worker/server status, recent
+internal and external runs, linked accounts, actual Kaggle GPU/TPU quota, run logs and output listings.
+Run notifications include buttons for status/logs and, after completion, outputs and the Kaggle page.
+The optional Dashboard button requires `KAGGLE_FLEET_DASHBOARD_URL` to be an HTTPS URL reachable from
+your phone. For security, only the configured one-to-one private chat is authorized; group chats and
+other users are ignored. The controller is read-only: it cannot push, stop or delete notebooks, or
+change account credentials/settings. See [`docs/telegram-control.md`](docs/telegram-control.md).
 
-After a successful push, a job is recorded as `SUBMITTED`. It becomes `QUEUED` or `RUNNING` only when a
-Kaggle status check confirms that state. This avoids reporting a queued submission as already executing.
+The lifecycle events are:
+- `QUEUE_ADDED`: a notebook entered KaggleFleet Queue; the message includes new items, queue positions, accounts and queue counts.
+- `PUSHED`: Kaggle accepted the notebook push. This acknowledgement does not mean execution has started.
+- `SUBMISSION_UNKNOWN`: KaggleFleet could not verify whether a push was accepted. Inspect Kaggle before retrying; the job is not automatically resubmitted.
+- `EXTERNAL_RUN_DETECTED`: a run started directly on Kaggle.com was discovered under a linked account.
+- `KAGGLE_QUEUED`: a status poll confirmed that Kaggle placed the kernel in its execution queue.
+- `RUNNING`: a status poll confirmed that execution has started.
+- `COMPLETE`, `ERROR` and `CANCELLED`: the corresponding terminal state was observed.
+
+After a successful push, a job is recorded as `SUBMITTED`. It becomes `QUEUED` or `RUNNING` only
+after a Kaggle status check confirms that state. This avoids treating a push acknowledgement as
+proof that the notebook is already executing.
+
 Notifications are sent by the `kfleet` process that notices a change: `kfleet worker`, `kfleet serve`,
 `run push --watch` or `run status`. Run a worker to get them without watching. The worker also sends
 `QUEUE_EMPTY` once every queued run has been started and has finished, an `ERROR` when a queued run
@@ -499,7 +521,7 @@ machine, prefer an SSH tunnel over exposing it:
 ssh -L 8080:127.0.0.1:8080 your-gpu-box     # then open http://127.0.0.1:8080 locally
 ```
 
-The panel is backed by a small JSON REST API, documented in [`docs/rest-api.md`](https://github.com/towhaEL/KaggleFleet/blob/main/docs/rest-api.md).
+The panel is backed by a small JSON REST API, documented in [`docs/rest-api.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/docs/rest-api.md).
 
 ## Using KaggleFleet from AI agents and scripts
 
@@ -538,7 +560,7 @@ claude mcp add kaggle-fleet -- kfleet mcp --notebooks-dir ./notebooks
 
 Or in a client's JSON config: `{"mcpServers": {"kaggle-fleet": {"command": "kfleet", "args": ["mcp"]}}}`.
 
-[`AGENTS.md`](https://github.com/towhaEL/KaggleFleet/blob/main/AGENTS.md) is a guide written for coding agents such as Claude Code or Codex:
+[`AGENTS.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/AGENTS.md) is a guide written for coding agents such as Claude Code or Codex:
 the workflow, the JSON shapes, how to pick an account with spare GPU quota, and what not to do.
 Copy it, or link to it, from your research repo's own `AGENTS.md` / `CLAUDE.md`.
 
@@ -574,7 +596,7 @@ When the Kaggle CLI refreshes an OAuth token, the new token is copied back into 
 leaking from another account would be caught instead of passing silently.
 
 Credentials are stored **unencrypted** on disk and protected only by file permissions, the same way
-the Kaggle CLI stores them. Run KaggleFleet on a machine you trust. See [`SECURITY.md`](https://github.com/towhaEL/KaggleFleet/blob/main/SECURITY.md).
+the Kaggle CLI stores them. Run KaggleFleet on a machine you trust. See [`SECURITY.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/SECURITY.md).
 
 ## CLI reference
 
@@ -607,14 +629,15 @@ Run `kfleet <command> <subcommand> --help` for every option.
 ## Limitations
 
 - **The GPU hours shown are estimates.** They count only runs launched through KaggleFleet, and a run's end time is when KaggleFleet noticed it finished. Kaggle's own quota page is authoritative.
-- **Status is polled.** Status comes from `kaggle kernels status`, so runs are refreshed only while a `kfleet worker` or `kfleet serve` is running, while you watch them (`--watch`), or when you ask (`run status`).
-- **Stopping a run deletes its kernel.** Kaggle has no public cancel call, so `kfleet run stop` deletes the kernel (and its earlier versions and outputs) on Kaggle. To keep the kernel, stop the run on kaggle.com instead.
+- **Status is polled.** Internal and discovered external runs are refreshed while a `kfleet worker` or `kfleet serve` is running, while you watch an internal run (`--watch`), or when you ask (`run status`). External discovery scans the first 200 most-recently-run owned kernels per account; first-start bootstrap checks up to 25 recent candidates per scan and retries the remainder on later scans. Kaggle exposes only each kernel's latest run timestamp, so multiple external launches of one kernel between scans can collapse to the latest one; internal/external origin correlation uses a five-minute timestamp window.
+- **External-run logs and outputs are latest-run guarded.** Kaggle's CLI status and output commands describe the latest run when no numeric version is supplied. For an external run, KaggleFleet checks `lastRunTime` before and after snapshot requests and during live log streams; if a later run has replaced it, the old job becomes uncertain and its latest-only logs/outputs are refused. External live logs use Kaggle CLI `kernels logs --follow`; automatic bulk downloads are disabled, and individual ZIP downloads are available only while that run is still the latest.
+- **Stopping a run deletes its kernel.** Kaggle has no public cancel call, so `kfleet run stop` deletes the kernel (and its earlier versions and outputs) on Kaggle. KaggleFleet deliberately does not offer the destructive stop action for external runs; stop those on kaggle.com instead.
 - **Linux and macOS only** (symlink-based sandboxes). On Windows, use WSL.
 
 ## Development
 
 ```bash
-git clone https://github.com/towhaEL/KaggleFleet.git
+git clone https://github.com/totiendat5101103024/KaggleFleet.git
 cd KaggleFleet
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
@@ -624,18 +647,18 @@ ruff check src tests
 ```
 
 The test suite never contacts Kaggle: the `kaggle` CLI is mocked or replaced with a fake script.
-See [`CONTRIBUTING.md`](https://github.com/towhaEL/KaggleFleet/blob/main/CONTRIBUTING.md).
+See [`CONTRIBUTING.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/CONTRIBUTING.md).
 
 ## Contributing and releases
 
 Bug reports, feature ideas and pull requests are welcome. Please read
-[`CONTRIBUTING.md`](https://github.com/towhaEL/KaggleFleet/blob/main/CONTRIBUTING.md) first, and report
-security issues privately as described in [`SECURITY.md`](https://github.com/towhaEL/KaggleFleet/blob/main/SECURITY.md).
+[`CONTRIBUTING.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/CONTRIBUTING.md) first, and report
+security issues privately as described in [`SECURITY.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/SECURITY.md).
 
-Releases are listed on the [GitHub releases page](https://github.com/towhaEL/KaggleFleet/releases) and
-[PyPI](https://pypi.org/project/kaggle-fleet/). Maintainers: see
-[`docs/RELEASING.md`](https://github.com/towhaEL/KaggleFleet/blob/main/docs/RELEASING.md).
+Releases and installable wheel/source archives are listed on the [GitHub releases page](https://github.com/totiendat5101103024/KaggleFleet/releases).
+This independent repository currently publishes GitHub Releases, not PyPI. Maintainers: see
+[`docs/RELEASING.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/docs/RELEASING.md).
 
 ## License
 
-[MIT](https://github.com/towhaEL/KaggleFleet/blob/main/LICENSE)
+[MIT](https://github.com/totiendat5101103024/KaggleFleet/blob/main/LICENSE)
