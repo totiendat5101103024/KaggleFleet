@@ -9,9 +9,11 @@ Errors are then printed as {"error": "..."} with a non-zero exit code.
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import sys
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -637,6 +639,26 @@ def cmd_run_push(args: argparse.Namespace, runner: KaggleRunner) -> int:
             print(f"{Style.RED}[!] Push failed:{Style.RESET}\n{job.error_message}", file=sys.stderr)
             return 1
 
+        if job.status == JobStatus.UNKNOWN or job.status_uncertain:
+            message = job.error_message or (
+                "Push outcome is unknown. Inspect Kaggle before retrying."
+            )
+            if args.json:
+                emit({
+                    "success": False,
+                    "outcome_uncertain": True,
+                    "error": message,
+                    "job": job.to_dict(),
+                    "notes": notes,
+                })
+            else:
+                print(
+                    f"{Style.YELLOW}[!] Push outcome is unknown; "
+                    f"inspect Kaggle before retrying:{Style.RESET}\n{message}",
+                    file=sys.stderr,
+                )
+            return 1
+
         extra: dict[str, Any] = {}
         if synced:
             extra["datasets"] = synced
@@ -1175,7 +1197,7 @@ def cmd_worker(args: argparse.Namespace, runner: KaggleRunner) -> int:
         lambda msg: print(f"{Style.DIM}{now_ts()}{Style.RESET} {msg}", flush=True))
     worker = FleetWorker(runner, interval=args.interval, auto_download=args.auto_download,
                          dispatch=not args.no_dispatch, owner="worker", log=log,
-                         watchdog=not args.no_watchdog)
+                         watchdog=not args.no_watchdog, discover_external_runs=True)
     try:
         worker.start()
     except WorkerBusyError as e:
@@ -1332,7 +1354,7 @@ def _write_or_print(args: argparse.Namespace, text: str, fmt: str, data: dict[st
 
 def _send_report(args: argparse.Namespace, runner: KaggleRunner, message: str,
                  job: Any = None) -> list[dict[str, Any]]:
-    from .notifications import NotificationEvent
+    from .notifications import NotificationEvent, job_version_context
 
     if not runner.notifier:
         raise ValueError("No notification channel is configured (see `kfleet notify`).")
@@ -1340,7 +1362,8 @@ def _send_report(args: argparse.Namespace, runner: KaggleRunner, message: str,
         event_type="RUN_REPORT", message=message,
         job_id=job.id if job else None, kernel_slug=job.kernel_slug if job else None,
         username=job.username if job else None,
-        kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}" if job else None), force=True)
+        kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}" if job else None,
+        **(job_version_context(job) if job else {})), force=True)
 
 
 def cmd_report_run(args: argparse.Namespace, runner: KaggleRunner) -> int:
@@ -1458,17 +1481,117 @@ def cmd_watchdog(args: argparse.Namespace, runner: KaggleRunner) -> int:
 # Serve Subcommand
 # -------------------------------------------------------------------------
 
-def cmd_serve(args: argparse.Namespace) -> int:
+def _read_mcp_bearer_token(account_name: str) -> str:
+    """Read an account-scoped MCP bearer token from GNOME Keyring."""
+    account = str(account_name or "").strip()
+    if not account or any(char in account for char in "\r\n"):
+        return ""
+
+    try:
+        result = subprocess.run(
+            [
+                "secret-tool", "lookup",
+                "service", "kagglefleet",
+                "account", account,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+    if result.returncode != 0:
+        return ""
+
+    return result.stdout.strip()
+
+
+def cmd_serve(args: argparse.Namespace, account_manager=None, runner=None) -> int:
     from .server.http_server import run_server
+
+    output_adapter = None
+    status_provider = None
+    skip_auto_download_account_ids: tuple[str, ...] = ()
+    mcp_account_name = getattr(args, "mcp_account", None)
+
+    if mcp_account_name:
+        if account_manager is None or runner is None:
+            return fail(args, "MCP setup unavailable", "The CLI account manager or runner was not initialized.")
+
+        account = account_manager.get_account(str(mcp_account_name))
+        if account is None:
+            return fail(args, "MCP account not found", f"No configured Kaggle account matches '{mcp_account_name}'.")
+
+        bearer_token = _read_mcp_bearer_token(str(mcp_account_name))
+
+        # Preserve interactive use from a terminal, but never prompt a service.
+        if not bearer_token and sys.stdin.isatty():
+            try:
+                bearer_token = getpass.getpass(
+                    "Kaggle MCP bearer token (input hidden): "
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\\nMCP setup cancelled.", file=sys.stderr)
+                return 130
+
+        if not bearer_token:
+            return fail(
+                args,
+                "MCP credential unavailable",
+                "No MCP token was found in GNOME Keyring. Run `kf mcp-login`.",
+            )
+
+        try:
+            from .mcp_integration import build_account_routed_backends, build_mcp_readonly_integration
+
+            integration = build_mcp_readonly_integration(
+                runner,
+                account_id=account.id,
+                bearer_token=bearer_token,
+            )
+            cli_account_ids = [
+                item.id for item in account_manager.list_accounts() if item.id != account.id
+            ]
+            backends = build_account_routed_backends(
+                runner,
+                mcp_integrations={account.id: integration},
+                cli_account_ids=cli_account_ids,
+            )
+        except Exception as exc:
+            # Avoid printing exception text that could contain credential-bearing URLs.
+            return fail(args, "Could not initialize read-only Kaggle MCP", type(exc).__name__)
+
+        output_adapter = backends.output_adapter
+        status_provider = backends.status_provider
+        skip_auto_download_account_ids = (account.id,)
+        print(f"Read-only Kaggle MCP enabled for @{account.username}.")
+        print("The token is held in memory only. Choose a ZIP in the Dashboard for this account;")
+        print("automatic CLI output downloads are skipped for it. Run submission remains CLI-based.")
 
     host = args.host or "127.0.0.1"
     port = 8080 if args.port is None else args.port
 
     print(f"{Style.BOLD}Starting KaggleFleet web panel on http://{host}:{port}{Style.RESET}")
     try:
-        return run_server(host=host, port=port, open_browser=args.open,
-                          notebooks_dir=args.notebooks_dir, outputs_dir=args.outputs_dir,
-                          allowed_hosts=args.allow_host, background_worker=not args.no_worker)
+        return run_server(
+            host=host,
+            port=port,
+            open_browser=args.open,
+            notebooks_dir=args.notebooks_dir,
+            outputs_dir=args.outputs_dir,
+            allowed_hosts=args.allow_host,
+            background_worker=not args.no_worker,
+            account_manager=account_manager,
+            notebook_manager=runner.notebook_manager if runner is not None else None,
+            runner=runner,
+            storage=runner.storage if runner is not None else None,
+            output_adapter=output_adapter,
+            status_provider=status_provider,
+            skip_auto_download_account_ids=skip_auto_download_account_ids,
+            discover_external_runs=True,
+        )
     except OSError as e:
         hint = " Is another server using it? Try --port." if e.errno in (48, 98, 10048) else ""
         return fail(args, f"Could not listen on {host}:{port}", f"{e.strerror or e}.{hint}")
@@ -1857,12 +1980,17 @@ def _build_subcommands(subparsers: Any) -> None:
 
     # 4. serve
     p_srv = _add(subparsers, "serve", help="Launch Modern Web UI Dashboard")
+    p_srv.add_argument(
+        "--mcp-account", metavar="ACCOUNT",
+        help="Opt in to read-only Kaggle MCP for this account (hidden token prompt; run submission stays CLI-based)",
+    )
     p_srv.add_argument("--host", default="127.0.0.1", help="Host interface (default: 127.0.0.1)")
     p_srv.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
     p_srv.add_argument("--open", action="store_true", help="Open browser on start")
     p_srv.add_argument("--allow-host", action="append", metavar="HOST",
-                       help="Extra hostname the panel may be reached as (repeatable), "
-                            "e.g. when behind a reverse proxy")
+                       help="Extra hostname accepted by API Host checks (repeatable; "
+                            "required for non-loopback access on wildcard binds). "
+                            "Does not add authentication.")
     p_srv.add_argument("--no-worker", action="store_true",
                        help="Do not run the background worker inside the server")
 
@@ -1884,8 +2012,8 @@ def _build_subcommands(subparsers: Any) -> None:
                            help="Command; gets event JSON on stdin and KFLEET_* environment variables")
     p_ntf_ev = _add(ntf_sub, "events", help="Choose which events notify")
     p_ntf_ev.add_argument("events", nargs="+", metavar="EVENT",
-                          help="COMPLETE DOWNLOADED ERROR CANCELLED QUEUE_EMPTY TOKEN_INVALID "
-                               "PIPELINE_DONE QUOTA_DIGEST RUN_REPORT")
+                          help="QUEUE_ADDED PUSHED SUBMISSION_UNKNOWN KAGGLE_QUEUED RUNNING COMPLETE DOWNLOADED "
+                               "ERROR CANCELLED QUEUE_EMPTY TOKEN_INVALID PIPELINE_DONE QUOTA_DIGEST RUN_REPORT")
     p_ntf_rm = _add(ntf_sub, "remove", help="Remove a channel")
     p_ntf_rm.add_argument("channel", choices=["telegram", "webhook", "command"])
     _add(ntf_sub, "test", help="Send a test notification to every channel")
@@ -1938,6 +2066,21 @@ def _build_subcommands(subparsers: Any) -> None:
     p_wd_dg.add_argument("--send", action="store_true", help="Send it to the notification channels")
 
 
+def _load_saved_notebooks_dir(storage: StorageEngine) -> Path | None:
+    """Load the last Dashboard-selected notebook directory, if it still exists."""
+    settings_path = storage.base_dir / "notebooks_dir.json"
+    try:
+        import json
+        saved = json.loads(settings_path.read_text(encoding="utf-8"))
+        raw_path = saved.get("path") if isinstance(saved, dict) else None
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return None
+        candidate = Path(raw_path).expanduser()
+        return candidate.resolve() if candidate.is_dir() else None
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1952,7 +2095,11 @@ def main(argv: list[str] | None = None) -> int:
 
     storage = StorageEngine()
     acc_mgr = AccountManager(storage=storage)
-    nb_mgr = NotebookManager(notebooks_dir=Path(args.notebooks_dir) if args.notebooks_dir else None)
+    notebooks_root = (
+        Path(args.notebooks_dir).expanduser() if args.notebooks_dir
+        else _load_saved_notebooks_dir(storage)
+    )
+    nb_mgr = NotebookManager(notebooks_dir=notebooks_root)
     from .notifications import get_notifier
     runner = KaggleRunner(account_manager=acc_mgr, notebook_manager=nb_mgr, storage=storage,
                           outputs_dir=args.outputs_dir,
@@ -2033,7 +2180,7 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_worker(args, runner)
 
     elif args.command == "serve":
-        return cmd_serve(args)
+        return cmd_serve(args, account_manager=acc_mgr, runner=runner)
 
     elif args.command == "doctor":
         return cmd_doctor(args, acc_mgr, nb_mgr, runner)

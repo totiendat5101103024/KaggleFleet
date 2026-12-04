@@ -256,7 +256,7 @@ class TestCliPhase1(unittest.TestCase):
         self.assertTrue(data["job"]["preflight_warnings"])
 
     def test_notify_config_never_prints_secrets(self):
-        token = "123456789:AAH-secret-token-value-abcdefghijklmn"
+        token = "123456789:TEST_ONLY_INVALID_TELEGRAM_TOKEN_000000"
         code, data = self.run_cli("notify", "telegram", "--bot-token", token, "--chat-id", "42", "--json")
         self.assertEqual(code, 0, data)
         code, data = self.run_cli("notify", "webhook", "https://hooks.slack.com/services/T0/B0/XYZSECRET",
@@ -309,27 +309,57 @@ class TestApiPhase1(Phase1Base):
     @patch("subprocess.run", return_value=PUSH_OK)
     def test_auto_account_and_preflight_conflict(self, run):
         self.add_job(self.alice, status=JobStatus.COMPLETE, hours=3)
-        status, body = self.api.dispatch("POST", "/api/runs", body_data={
-            "notebook": "train.ipynb", "account_id": "auto", "strip_outputs": True})
+
+        status, prepared = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "train.ipynb",
+            "account_id": "auto",
+            "strip_outputs": True,
+            "auto_download": False,
+        })
+        self.assertEqual(status, 200, prepared)
+        self.assertTrue(prepared["ok"], prepared)
+        self.assertTrue(prepared["preflight"]["auto_routed"])
+
+        status, body = self.api.dispatch(
+            "POST",
+            f"/api/confirmations/{prepared['confirmation_id']}/confirm",
+            body_data={"token": prepared["token"]},
+        )
         self.assertEqual(status, 201, body)
         self.assertEqual(body["job"]["username"], "bob")
         self.assertTrue(body["job"]["auto_routed"])
 
         pushes = run.call_count
-        status, body = self.api.dispatch("POST", "/api/runs", body_data={"notebook": "empty.ipynb"})
-        self.assertEqual(status, 409)
-        self.assertEqual(body["preflight"][0]["code"], "no_code")
+
+        status, blocked = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "empty.ipynb",
+            "account_id": "auto",
+            "auto_download": False,
+        })
+        self.assertEqual(status, 422, blocked)
+        self.assertFalse(blocked["ok"])
+        no_code = next(
+            check for check in blocked["preflight"]["checks"]
+            if check["name"] == "runner_no_code"
+        )
+        self.assertEqual(no_code["status"], "fail")
         self.assertEqual(run.call_count, pushes)
 
-        status, body = self.api.dispatch("POST", "/api/runs",
-                                         body_data={"notebook": "empty.ipynb", "force": True})
-        self.assertEqual(status, 201, body)
+        status, forced = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "empty.ipynb",
+            "account_id": "auto",
+            "force": True,
+            "auto_download": False,
+        })
+        self.assertEqual(status, 422, forced)
+        self.assertIn("force", forced["error"].lower())
+        self.assertEqual(run.call_count, pushes)
 
 
 class TestNotifications(Phase1Base):
     def test_redact(self):
         text = ('push failed key=0123456789abcdef0123456789abcdef '
-                '{"token": "eyJhbGciOiJIUzI1NiJ9.abc"} bot 123456789:AAHabcdefghijklmnopqrstuvwxyz0123456')
+                '{"token": "eyJhbGciOiJIUzI1NiJ9.abc"} bot 123456789:TEST_ONLY_INVALID_TELEGRAM_TOKEN_000000')
         out = redact(text, ("mysecretvalue",))
         self.assertNotIn("0123456789abcdef", out)
         self.assertNotIn("eyJhbGci", out)
@@ -373,6 +403,45 @@ class TestNotifications(Phase1Base):
         self.assertEqual(n.send(NotificationEvent("DOWNLOADED", "x")), [])
         urlopen.assert_not_called()
 
+    def test_kaggle_version_context_is_rendered_for_telegram_and_discord_webhook(self):
+        notifier = Notifier(self.tmp / "hub" / "version-notifications.json")
+        notifier.configure_telegram("999:BOTTOKENSECRET", "42")
+        notifier.configure_webhook("https://discord.com/api/webhooks/1/WEBHOOKSECRET")
+        event = NotificationEvent(
+            event_type="RUNNING",
+            message="Kernel is running.",
+            job_id="job_44",
+            kernel_slug="cifar100-seed44",
+            username="alice",
+            kaggle_version="7",
+            version_label="CIFAR100_seed44_baseline",
+            version_source="push_ack",
+        )
+
+        with patch.object(
+            Notifier, "_post_telegram_json", return_value=(200, b'{"ok": true}')
+        ) as telegram_send, patch.object(
+            Notifier, "_post_json", return_value=(204, b"")
+        ) as webhook_send:
+            results = notifier.send(event)
+
+        self.assertEqual(
+            results,
+            [
+                {"channel": "telegram", "ok": True},
+                {"channel": "webhook", "ok": True},
+            ],
+        )
+        telegram_payload = telegram_send.call_args.args[1]
+        webhook_payload = webhook_send.call_args.args[1]
+        expected_version = "Kaggle version: 7"
+        expected_label = "KaggleFleet version label: CIFAR100_seed44_baseline"
+        for payload_text in (telegram_payload["text"], webhook_payload["content"], webhook_payload["text"]):
+            self.assertIn(expected_version, payload_text)
+            self.assertIn(expected_label, payload_text)
+        self.assertEqual(webhook_payload["kaggle_version"], "7")
+        self.assertEqual(webhook_payload["version_label"], "CIFAR100_seed44_baseline")
+
     @patch("urllib.request.urlopen")
     def test_webhook_failure_does_not_leak_url(self, urlopen):
         import urllib.error
@@ -385,15 +454,110 @@ class TestNotifications(Phase1Base):
         self.assertNotIn("SECRETPART", json.dumps(result))
         self.assertNotIn("SECRETPART", json.dumps(n.public_config()))
 
+    def test_send_retries_only_the_failed_notification_channel(self):
+        notifier = Notifier(self.tmp / "hub" / "n.json")
+        notifier.configure_telegram("111:test-token", "42")
+        notifier.configure_webhook("https://example.com/hook")
+        with patch.object(
+            notifier, "_send_telegram", return_value={"channel": "telegram", "ok": True}
+        ) as telegram, patch.object(
+            notifier, "_send_webhook", return_value={"channel": "webhook", "ok": True}
+        ) as webhook:
+            results = notifier.send(
+                NotificationEvent("COMPLETE", "done"),
+                only_channels={"telegram"},
+            )
+
+        self.assertEqual(results, [{"channel": "telegram", "ok": True}])
+        telegram.assert_called_once()
+        webhook.assert_not_called()
+
     def test_command_hook_gets_event_on_stdin_and_env(self):
         out = self.tmp / "hook.json"
         script = ("import json,os,sys; d=json.load(sys.stdin); "
                   f"d['env']=os.environ['KFLEET_EVENT']; open({str(out)!r},'w').write(json.dumps(d))")
         hook = CommandHook(f'"{sys.executable}" -c "{script}"', ["COMPLETE"])
-        self.assertTrue(hook.send(NotificationEvent("COMPLETE", "done; rm -rf /", job_id="j1"))["ok"])
+        event = NotificationEvent(
+            "COMPLETE", "done; rm -rf /", job_id="j1",
+            kaggle_version="7", version_label="CIFAR100_seed44_baseline",
+            version_source="push_ack",
+        )
+        self.assertTrue(hook.send(event)["ok"])
         data = json.loads(out.read_text())
         self.assertEqual((data["env"], data["job_id"], data["message"]), ("COMPLETE", "j1", "done; rm -rf /"))
+        self.assertEqual(data["kaggle_version"], "7")
+        self.assertEqual(data["version_label"], "CIFAR100_seed44_baseline")
         self.assertTrue(hook.send(NotificationEvent("ERROR", "x")).get("skipped"))
+
+    def test_lifecycle_notifications_include_kaggle_version_and_label(self):
+        notifier = MagicMock()
+        self.runner.notifier = notifier
+        job = self.add_job(self.alice, status=JobStatus.SUBMITTED, slug="cifar100-seed44")
+        job.submission_phase = "acknowledged"
+        job.remote_version_after = "7"
+        job.remote_version_source = "push_ack"
+        job.version_label = "CIFAR100_seed44_baseline"
+        self.runner.save_job(job)
+
+        self.runner.notify_status_transition(None, job)
+        pushed = notifier.send.call_args_list[-1].args[0]
+        self.assertEqual(pushed.event_type, "PUSHED")
+        self.assertEqual(pushed.kaggle_version, "7")
+        self.assertEqual(pushed.version_label, "CIFAR100_seed44_baseline")
+        self.assertIn("Kaggle version: 7", pushed.text())
+        self.assertIn("KaggleFleet version label: CIFAR100_seed44_baseline", pushed.text())
+
+        job = self.runner.get_job(job.id)
+        job.status = JobStatus.RUNNING
+        self.runner.save_job(job)
+        self.runner.notify_status_transition(JobStatus.SUBMITTED, job)
+        running = notifier.send.call_args_list[-1].args[0]
+        self.assertEqual(running.event_type, "RUNNING")
+        self.assertEqual(running.kaggle_version, "7")
+        self.assertEqual(running.version_label, "CIFAR100_seed44_baseline")
+
+        job = self.runner.get_job(job.id)
+        job.status = JobStatus.COMPLETE
+        self.runner.save_job(job)
+        self.runner.notify_status_transition(JobStatus.RUNNING, job)
+        complete = notifier.send.call_args_list[-1].args[0]
+        self.assertEqual(complete.event_type, "COMPLETE")
+        self.assertEqual(complete.kaggle_version, "7")
+        self.assertEqual(complete.version_label, "CIFAR100_seed44_baseline")
+
+    def test_run_report_notifications_keep_version_context(self):
+        from kaggle_fleet.worker import FleetWorker
+        from kaggle_fleet.cli import _send_report
+
+        notifier = MagicMock()
+        notifier.enabled_events = ["RUN_REPORT"]
+        self.runner.notifier = notifier
+        job = self.add_job(self.alice, status=JobStatus.COMPLETE, slug="report-seed44")
+        job.remote_version_after = "7"
+        job.remote_version_source = "push_ack"
+        job.version_label = "CIFAR100_seed44_baseline"
+        self.runner.save_job(job)
+
+        worker = FleetWorker(
+            self.runner, auto_download=False, dispatch=False,
+            reload_notifier=False, watchdog=False,
+        )
+        with patch("kaggle_fleet.run_reports.build_run_report", return_value={}), patch(
+            "kaggle_fleet.run_reports.summary_text", return_value="Run report summary"
+        ):
+            worker._send_run_report(job.id)
+        worker_event = notifier.send.call_args.args[0]
+        self.assertEqual(worker_event.event_type, "RUN_REPORT")
+        self.assertEqual(worker_event.kaggle_version, "7")
+        self.assertEqual(worker_event.version_label, "CIFAR100_seed44_baseline")
+
+        notifier.reset_mock()
+        _send_report(None, self.runner, "Manual run report", job=job)
+        cli_event = notifier.send.call_args.args[0]
+        self.assertEqual(cli_event.event_type, "RUN_REPORT")
+        self.assertEqual(cli_event.kaggle_version, "7")
+        self.assertEqual(cli_event.version_label, "CIFAR100_seed44_baseline")
+        self.assertTrue(notifier.send.call_args.kwargs["force"])
 
     def test_status_notifications_fire_once_per_transition(self):
         notifier = MagicMock()
@@ -405,6 +569,148 @@ class TestNotifications(Phase1Base):
             self.runner.check_status(job.id)
         events = [c.args[0].event_type for c in notifier.send.call_args_list]
         self.assertEqual(events, ["COMPLETE"])
+
+    def test_failed_status_notification_is_persisted_and_retried_per_channel(self):
+        notifier = MagicMock()
+        notifier.send.side_effect = [
+            [
+                {"channel": "telegram", "ok": False},
+                {"channel": "webhook", "ok": True},
+            ],
+            [{"channel": "telegram", "ok": True}],
+        ]
+        self.runner.notifier = notifier
+        job = self.add_job(self.alice)
+
+        self.runner._notify_once("COMPLETE", job, "The run completed while the host was offline.")
+
+        pending = self.storage.load_document(
+            "notification_outbox.json", lambda: {"schema_version": 1, "events": []}
+        )["events"]
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["failed_channels"], ["telegram"])
+        self.assertNotIn("COMPLETE", self.runner.get_job(job.id).notification_events)
+
+        self.assertEqual(self.runner.retry_pending_notifications(), 1)
+        self.assertIn("COMPLETE", self.runner.get_job(job.id).notification_events)
+        self.assertEqual(
+            notifier.send.call_args_list[1].kwargs["only_channels"], {"telegram"}
+        )
+        self.assertEqual(
+            self.storage.load_document(
+                "notification_outbox.json", lambda: {"schema_version": 1, "events": []}
+            )["events"],
+            [],
+        )
+
+    def test_worker_retries_pending_notifications_on_next_tick(self):
+        from kaggle_fleet.worker import FleetWorker
+
+        notifier = MagicMock()
+        notifier.send.side_effect = [
+            [{"channel": "telegram", "ok": False}],
+            [{"channel": "telegram", "ok": True}],
+        ]
+        self.runner.notifier = notifier
+        job = self.add_job(self.alice, status=JobStatus.COMPLETE)
+        self.runner._notify_once("COMPLETE", job, "Completed during host downtime.")
+
+        # Simulate a new KaggleFleet process loading the same persisted state.
+        from kaggle_fleet.kaggle_runner import KaggleRunner
+
+        restarted_runner = KaggleRunner(
+            account_manager=self.mgr,
+            notebook_manager=self.runner.notebook_manager,
+            storage=self.storage,
+            outputs_dir=self.runner.outputs_dir,
+            notifier=notifier,
+        )
+        worker = FleetWorker(
+            restarted_runner,
+            reload_notifier=False,
+            dispatch=False,
+            auto_download=False,
+            watchdog=False,
+        )
+        summary = worker.tick()
+
+        self.assertEqual(summary["notifications_retried"], 1)
+        self.assertIn("COMPLETE", restarted_runner.get_job(job.id).notification_events)
+
+    def test_legacy_default_events_are_upgraded_but_custom_events_are_preserved(self):
+        from kaggle_fleet.notifications import DEFAULT_EVENTS
+
+        legacy = [
+            "COMPLETE",
+            "ERROR",
+            "CANCELLED",
+            "PIPELINE_DONE",
+            "TOKEN_INVALID",
+            "QUOTA_DIGEST",
+        ]
+
+        legacy_path = self.tmp / "legacy" / "notifications.json"
+        legacy_path.parent.mkdir(parents=True)
+        legacy_path.write_text(
+            json.dumps({"events": legacy}),
+            encoding="utf-8",
+        )
+
+        notifier = Notifier(legacy_path)
+        self.assertEqual(notifier.enabled_events, DEFAULT_EVENTS)
+
+        saved = json.loads(legacy_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["events"], DEFAULT_EVENTS)
+
+        # Upgrade the intermediate defaults that predate SUBMISSION_UNKNOWN.
+        intermediate_path = self.tmp / "intermediate" / "notifications.json"
+        intermediate_path.parent.mkdir(parents=True)
+        intermediate_path.write_text(
+            json.dumps({
+                "events": [
+                    "QUEUE_ADDED", "PUSHED", "KAGGLE_QUEUED", "RUNNING",
+                    "COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE",
+                    "TOKEN_INVALID", "QUOTA_DIGEST",
+                ]
+            }),
+            encoding="utf-8",
+        )
+
+        intermediate = Notifier(intermediate_path)
+        self.assertEqual(intermediate.enabled_events, DEFAULT_EVENTS)
+        intermediate_saved = json.loads(
+            intermediate_path.read_text(encoding="utf-8")
+        )
+        self.assertEqual(intermediate_saved["events"], DEFAULT_EVENTS)
+
+        # Migrate the previous defaults while preserving explicitly custom selections.
+        pre_external_path = self.tmp / "pre_external" / "notifications.json"
+        pre_external_path.parent.mkdir(parents=True)
+        pre_external_path.write_text(
+            json.dumps({
+                "events": [
+                    "QUEUE_ADDED", "PUSHED", "SUBMISSION_UNKNOWN", "KAGGLE_QUEUED",
+                    "RUNNING", "COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE",
+                    "TOKEN_INVALID", "QUOTA_DIGEST",
+                ]
+            }),
+            encoding="utf-8",
+        )
+        pre_external = Notifier(pre_external_path)
+        self.assertEqual(pre_external.enabled_events, DEFAULT_EVENTS)
+
+        custom_path = self.tmp / "custom" / "notifications.json"
+        custom_path.parent.mkdir(parents=True)
+        custom_path.write_text(
+            json.dumps({"events": ["ERROR", "RUN_REPORT"]}),
+            encoding="utf-8",
+        )
+
+        custom = Notifier(custom_path)
+        self.assertEqual(custom.enabled_events, ["ERROR", "RUN_REPORT"])
+
+        custom_saved = json.loads(custom_path.read_text(encoding="utf-8"))
+        self.assertEqual(custom_saved["events"], ["ERROR", "RUN_REPORT"])
 
     def test_notifier_errors_never_break_the_runner(self):
         self.runner.notifier = MagicMock()

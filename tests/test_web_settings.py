@@ -14,7 +14,7 @@ from kaggle_fleet.server.api_handlers import ApiDispatcher, RawResponse
 from tests.test_phase3 import Phase3Base
 
 _ENV = {k: v for k, v in os.environ.items() if not k.startswith("KAGGLE_FLEET_TELEGRAM")}
-TOKEN = "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+TOKEN = "123456789:TEST_ONLY_INVALID_TELEGRAM_TOKEN_000000"
 
 
 class WebBase(Phase3Base):
@@ -34,6 +34,10 @@ class TestNotificationApi(WebBase):
         code, data = self.api.dispatch("GET", "/api/notifications")
         self.assertEqual((code, data["channels"]), (200, []))
         self.assertTrue(data["command_allowed"])
+        self.assertTrue({
+            "QUEUE_ADDED", "PUSHED", "SUBMISSION_UNKNOWN", "EXTERNAL_RUN_DETECTED",
+            "KAGGLE_QUEUED", "RUNNING"
+        }.issubset(set(data["available_events"])))
 
         code, data = self.api.dispatch("POST", "/api/notifications/telegram",
                                        body_data={"bot_token": TOKEN, "chat_id": "42"})
@@ -116,30 +120,47 @@ class TestAccountAndLaunchApi(WebBase):
             "notebook": "tune.ipynb", "params": ["not a param"]})
         self.assertEqual(code, 400)
 
-    def test_run_with_local_data_uploads_then_pushes(self):
+    def test_local_data_upload_is_rejected_by_confirmation_flow(self):
         data_dir = self.tmp / "localdata"
         data_dir.mkdir()
-        (data_dir / "a.csv").write_text("x\n1\n")
-        code, data = self.api.dispatch("POST", "/api/runs", body_data={
-            "notebook": "tune.ipynb", "account_id": "bob", "local_data": [str(data_dir)],
-            "auto_download": False})
-        self.assertEqual(code, 201, data)
-        self.assertEqual(data["job"]["dataset_sources"], ["bob/kfleet-localdata"])
-        self.assertEqual(data["datasets"][0]["ref"], "bob/kfleet-localdata")
-        self.assertIn("bob/kfleet-localdata", self.kaggle.datasets)
-        code, data = self.api.dispatch("POST", "/api/runs", body_data={
-            "notebook": "tune.ipynb", "account_id": "bob", "local_data": [str(self.tmp / "missing")]})
-        self.assertEqual(code, 404)
-        self.assertEqual(len(self.kaggle.pushes()), 1)
+        (data_dir / "a.csv").write_text("x\\n1\\n")
+
+        code, data = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "tune.ipynb",
+            "account_id": "bob",
+            "local_data": [str(data_dir)],
+            "auto_download": False,
+        })
+        self.assertEqual(code, 422, data)
+        self.assertIn("local_data", data["error"])
+        self.assertEqual(self.kaggle.datasets, {})
+        self.assertEqual(self.kaggle.pushes(), [])
+
+        code, missing = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "tune.ipynb",
+            "account_id": "bob",
+            "local_data": [str(self.tmp / "missing")],
+            "auto_download": False,
+        })
+        self.assertEqual(code, 422, missing)
+        self.assertIn("local_data", missing["error"])
+        self.assertEqual(self.kaggle.datasets, {})
+        self.assertEqual(self.kaggle.pushes(), [])
 
     def test_local_data_not_uploaded_when_preflight_blocks(self):
         data_dir = self.tmp / "d2"
         data_dir.mkdir()
         (data_dir / "a.txt").write_text("x")
-        code, data = self.api.dispatch("POST", "/api/runs", body_data={
-            "notebook": "empty.ipynb", "account_id": "bob", "local_data": [str(data_dir)]})
-        self.assertEqual(code, 409)
+
+        code, data = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "empty.ipynb",
+            "account_id": "bob",
+            "local_data": [str(data_dir)],
+        })
+        self.assertEqual(code, 422, data)
+        self.assertIn("local_data", data["error"])
         self.assertEqual(self.kaggle.datasets, {})
+        self.assertEqual(self.kaggle.pushes(), [])
 
 
 class TestDatasetAndReportApi(WebBase):
@@ -168,7 +189,12 @@ class TestDatasetAndReportApi(WebBase):
         code, data = self.api.dispatch("POST", "/api/watchdog/digest", body_data={})
         self.assertEqual(code, 200)
         self.assertFalse(data["sent"])
-        self.assertIn("Unused this week", data["message"])
+        self.assertIn(
+            "Actual Kaggle GPU quota is unavailable for all 2 account(s)",
+            data["message"],
+        )
+        self.assertIn("no fleet estimate was substituted", data["message"])
+        self.assertNotIn("Unused this week", data["message"])
         self.runner.notifier = None
         code, data = self.api.dispatch("POST", "/api/watchdog/digest", body_data={"send": True})
         self.assertEqual(code, 409)

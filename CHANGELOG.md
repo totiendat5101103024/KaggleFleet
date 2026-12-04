@@ -4,7 +4,54 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-04
+
+### Added
+- Jobs API pagination with bounded page sizes, offset navigation, status counts, account filtering and case-insensitive search across job identifiers and failure details.
+- Jobs Dashboard search, status tabs, result counts, configurable page size and previous/next navigation, while retaining version-aware and external-run action restrictions.
+- Opt-in Kaggle MCP read-only transport with runtime request-envelope support,
+  account-scoped status/output adapters and constrained ZIP downloads.
+- Version-pinned CLI output listing and single-ZIP download, plus REST monitor/output
+  routes with dependency injection; MCP remains disabled in the stock CLI server.
+- Queue and run lifecycle notifications for queue entry, accepted pushes, Kaggle-queued
+  state, confirmed execution, and terminal outcomes.
+- Persistent per-job notification event markers to suppress duplicate lifecycle messages.
+- Dedicated `SUBMISSION_UNKNOWN` notifications for ambiguous push outcomes, without automatic retries or duplicate generic queue errors.
+- Discovery and Dashboard tracking for runs launched directly on Kaggle.com by enabled, valid linked accounts, with origin-aware status notifications and latest-run-safe logs/ZIP outputs.
+- Read-only Telegram Control Center with private-chat authorization, `/start` inline menu, status/runs/accounts/quota/logs/output commands, persistent update offsets, and inline action buttons on job notifications.
+
+- Editable Kernel titles with automatically generated, validated slugs; configuration fingerprints allow different seeds/parameters to use distinct Jobs while guarding against duplicate active configurations.
+- Optional KaggleFleet Version Labels (up to 50 characters) are persisted with Jobs and shown in the Jobs list and Telegram/webhook lifecycle notifications beside a confirmed Kaggle version. A Version Label is local KaggleFleet metadata, not Kaggle.com's official Version Name.
+- QUOTA_DIGEST uses Kaggle's actual GPU quota data and reports unavailable quota explicitly instead of substituting estimated fleet usage.
+
+### Changed
+- Save & Run All submissions through KaggleFleet set the Kaggle notebook visibility to Public. Do not submit credentials, API keys, private datasets, confidential code or sensitive outputs.
+- Successful push acknowledgement is recorded as `SUBMITTED`; `RUNNING` now means
+  Kaggle has confirmed execution. Worker and queue reconciliation poll acknowledged
+  submissions before `started_at` is available.
+- The REST bulk-output endpoint now returns `410 Gone`; use exact-version output
+  listing and the selected-ZIP download endpoint instead.
+- External runs are routed through their linked account's CLI credentials, never through
+  the internal MCP `push_ack` monitor; destructive stop and automatic bulk downloads are disabled.
+
+## [0.5.0] - 2026-12-01
+
+### Added
+- Notebook registry for local workspace notebooks and Kaggle notebook references,
+  with ownership and source metadata.
+- Read-only preflight and immutable, SHA-256-verified local notebook snapshots.
+- Explicit Save & Run All review and single-use confirmation flow.
+- Staged notebook and kernel metadata integrity verification before submission.
+- Crash recovery and operator-driven reconciliation for ambiguous UNKNOWN outcomes,
+  including verified Kaggle version association.
+- Real-browser end-to-end coverage for confirmation, cancellation and recovery flows.
+
+### Changed
+- Run-now submission uses Preflight, Review and Confirm instead of direct submission.
+- Job history reads fail closed in safety-critical submission and recovery paths.
+- HTTP request validation, Host/Origin checks and request-size limits are stricter.
+- Queue and Sweep retain their automatic output-download preference independently
+  of the Run-now confirmation flow.
 
 ## [0.4.0] - 2026-11-30
 

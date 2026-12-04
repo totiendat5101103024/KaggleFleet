@@ -75,7 +75,7 @@ CHAIN_PARAM_KEYS = ("FLEET_CHAIN_INDEX", "FLEET_MAX_CHAINS", "FLEET_RESUME_DIR")
 
 _DONE = (JobStatus.COMPLETE, JobStatus.DOWNLOADED)
 _FAILED = (JobStatus.ERROR, JobStatus.CANCELLED)
-_ACTIVE = (JobStatus.QUEUED, JobStatus.RUNNING)
+_ACTIVE = (JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING)
 
 
 def _now() -> datetime:
@@ -137,6 +137,10 @@ def bridge_dataset_slug(job: JobRecord) -> str:
     return f"{slug[:43].strip('-')}-{digest}"
 
 
+class QueueOutputUnavailableError(RuntimeError):
+    """A queue dependency needs local files unavailable through its backend."""
+
+
 class JobQueue:
     """The persistent queue plus the dispatcher a worker runs every tick."""
 
@@ -148,6 +152,8 @@ class JobQueue:
         self.downloads_enabled = True
         self.max_download_attempts = 3
         self._download_failures: dict[str, int] = {}
+        # Set by an MCP-aware worker; absent accounts keep the legacy CLI path.
+        self.skip_output_download_account_ids: frozenset[str] = frozenset()
 
     # -- persistence -----------------------------------------------------------
 
@@ -314,10 +320,99 @@ class JobQueue:
             chain_stop_file=chain_stop_file,
         )
 
+    def _notify_added(self, items: list[QueueItem]) -> None:
+        """Send one queue summary after the new items have been persisted."""
+        notifier = getattr(self.runner, "notifier", None)
+        if not notifier or not items:
+            return
+
+        try:
+            from .notifications import NotificationEvent
+
+            ordered = self.list(include_finished=False)
+            positions = {
+                item.id: index + 1 for index, item in enumerate(ordered)
+            }
+            new_ids = {item.id for item in items}
+            newly_added = [item for item in ordered if item.id in new_ids]
+            existing = [item for item in ordered if item.id not in new_ids]
+
+            displayed = newly_added[:10]
+            displayed.extend(existing[:max(0, 10 - len(displayed))])
+
+            lines = [
+                f"{len(items)} notebook run(s) added to KaggleFleet Queue."
+            ]
+
+            for item in displayed:
+                notebook = Path(
+                    item.options.get("notebook") or "notebook"
+                ).name
+                account_ref = item.options.get("account_id")
+
+                if not account_ref:
+                    account_label = "active account"
+                elif str(account_ref).strip().lower() in AUTO_ACCOUNT_VALUES:
+                    account_label = "auto-pick account"
+                else:
+                    account = self.runner.account_manager.get_account(
+                        str(account_ref)
+                    )
+                    account_label = (
+                        account.username if account else str(account_ref)
+                    )
+
+                position = positions.get(item.id)
+                position_text = (
+                    f" | Position: {position}" if position is not None else ""
+                )
+                marker = "NEW" if item.id in new_ids else item.state
+
+                version_label = str(item.options.get("version_label") or "").strip()
+                version_text = f" | Version label: {version_label}" if version_label else ""
+                lines.append(
+                    f"- {marker} | {notebook} | Account: {account_label} | "
+                    f"Priority: {item.priority} | Queue ID: {item.id}{position_text}"
+                    f"{version_text}"
+                )
+
+            hidden_new = max(0, len(newly_added) - 10)
+            hidden_total = max(0, len(ordered) - len(displayed))
+            hidden_existing = max(0, hidden_total - hidden_new)
+
+            if hidden_new:
+                lines.append(f"- ...and {hidden_new} newly added item(s)")
+            if hidden_existing:
+                lines.append(f"- ...and {hidden_existing} other pending item(s)")
+
+            counts = self.counts()
+            states = (
+                QueueState.PENDING,
+                QueueState.DISPATCHING,
+                QueueState.DISPATCHED,
+                QueueState.FAILED,
+                QueueState.SKIPPED,
+                QueueState.CANCELLED,
+            )
+            totals = ", ".join(
+                f"{state}: {counts.get(state, 0)}" for state in states
+            )
+            lines.extend(["", f"Queue totals — {totals}"])
+
+            notifier.send(
+                NotificationEvent(
+                    event_type="QUEUE_ADDED",
+                    message="\n".join(lines),
+                )
+            )
+        except Exception:
+            pass  # Notifications must never interrupt a queue operation.
+
     def add(self, options: RunOptions, **kwargs: Any) -> QueueItem:
         """Validate and queue a run (see `prepare` for the arguments)."""
         item = self.prepare(options, **kwargs)
         self._update(item)
+        self._notify_added([item])
         return item
 
     def add_many(self, items: list[QueueItem]) -> None:
@@ -328,6 +423,7 @@ class JobQueue:
             for item in items:
                 item.updated_at = now
             self._save_all(existing + items)
+        self._notify_added(items)
 
     def group_items(self, group: str) -> list[QueueItem]:
         return [i for i in self.list() if i.group == group]
@@ -379,6 +475,7 @@ class JobQueue:
                 chain_stop_file=chain_stop_file,
             )
             self._update(item)
+        self._notify_added([item])
         return item
 
     def cancel_chain_successors(self, job: JobRecord) -> list[str]:
@@ -496,9 +593,34 @@ class JobQueue:
             dep = items[ref]
             if dep.state in QueueState.OPEN:
                 return "waiting", None, f"waiting for queued {ref}"
+
             if dep.state != QueueState.DISPATCHED or not dep.job_id:
-                return "failed", None, f"{ref} is {dep.state}"
+                if not dep.job_id:
+                    return "failed", None, f"{ref} is {dep.state}"
+
+                job = self.runner.get_job(dep.job_id)
+                if job is None:
+                    return "failed", None, f"job {dep.job_id} is missing from history"
+
+                if job.status == JobStatus.UNKNOWN or job.status_uncertain:
+                    return (
+                        "waiting",
+                        job,
+                        f"waiting for manual reconciliation of {job.id}: push outcome unknown",
+                    )
+
+                if job.status in _DONE:
+                    return "done", job, ""
+
+                if job.status in _FAILED:
+                    return "failed", job, f"{job.id} ended {job.status}"
+
+                # A linked job that is still active must not be bypassed,
+                # even when the queue item itself is marked FAILED.
+                return "waiting", job, f"waiting for {job.id} ({job.status})"
+
             ref = dep.job_id
+
         job = self.runner.get_job(ref)
         if job is None:
             return "failed", None, f"job {ref} is missing from history"
@@ -506,6 +628,12 @@ class JobQueue:
             return "done", job, ""
         if job.status in _FAILED:
             return "failed", job, f"{job.id} ended {job.status}"
+        if job.status == JobStatus.UNKNOWN or job.status_uncertain:
+            return (
+                "waiting",
+                job,
+                f"waiting for manual reconciliation of {job.id}: push outcome unknown",
+            )
         return "waiting", job, f"waiting for {job.id} ({job.status})"
 
     def dependencies(self, item: QueueItem, items: dict[str, QueueItem] | None = None
@@ -533,30 +661,131 @@ class JobQueue:
 
     def recover(self) -> list[str]:
         """
-        Settle items left DISPATCHING by a worker that died mid-push. Call it
-        only while holding the worker lock, when no other dispatcher runs.
+        Settle items left DISPATCHING by a worker that died mid-push.
+        Call only while holding the worker lock.
         """
         fixed: list[str] = []
+        now = datetime.now(timezone.utc)
+
         for item in self.list():
             if item.state != QueueState.DISPATCHING:
                 continue
-            jobs = [j for j in self.runner.list_jobs(limit=100_000)
-                    if j.queue_item_id == item.id and j.id not in item.attempt_job_ids]
+
+            jobs = [
+                j for j in self.runner.list_jobs_strict(limit=100_000)
+                if j.queue_item_id == item.id and j.id not in item.attempt_job_ids
+            ]
             job = jobs[0] if jobs else None
+
             if job is None:
-                item.state = QueueState.PENDING          # nothing was staged or pushed
-            elif job.started_at:
-                item.state, item.job_id = QueueState.DISPATCHED, job.id
+                # No JobRecord means staging/push never reached durable job creation.
+                item.state = QueueState.PENDING
+                item.job_id = None
+                item.last_error = None
+                item.next_attempt_at = None
+
             else:
-                msg = ("The worker stopped while this run was being pushed, so it is unknown "
-                       "whether Kaggle started it. Check kaggle.com before queueing it again.")
-                item.state, item.job_id, item.last_error = QueueState.FAILED, job.id, msg
-                if job.status in _ACTIVE:
-                    job.status, job.error_message = JobStatus.ERROR, msg
+                phase = job.submission_phase or ""
+
+                confirmed = phase == "acknowledged" or bool(job.started_at)
+                rejected = (
+                    phase == "rejected"
+                    or (
+                        job.status == JobStatus.ERROR
+                        and job.exit_code is not None
+                        and phase not in {"push_invoked", "outcome_unknown"}
+                    )
+                )
+                uncertain = (
+                    job.status == JobStatus.UNKNOWN
+                    or job.status_uncertain
+                    or phase in {"push_invoked", "outcome_unknown"}
+                    or (
+                        bool(job.push_invoked_at)
+                        and not confirmed
+                        and not rejected
+                    )
+                )
+
+                if uncertain:
+                    # The write-ahead marker proves Kaggle may have received
+                    # the request. Never retry this job automatically.
+                    msg = job.error_message or (
+                        "Push outcome is unknown after worker interruption. "
+                        "Inspect Kaggle before retrying."
+                    )
+                    job.status = JobStatus.UNKNOWN
+                    job.status_uncertain = True
+                    job.submission_phase = "outcome_unknown"
+                    job.error_message = msg
                     self.runner.save_job(job)
+
+                    item.state = QueueState.FAILED
+                    item.job_id = job.id
+                    item.last_error = msg
+                    item.next_attempt_at = None
+
+                elif confirmed:
+                    item.state = QueueState.DISPATCHED
+                    item.job_id = job.id
+                    item.last_error = None
+                    item.next_attempt_at = None
+
+                elif rejected:
+                    # Preserve the normal queue retry policy for a definite
+                    # Kaggle rejection, including transient quota rejections.
+                    msg = job.error_message or "Kaggle rejected the push."
+                    item.attempts += 1
+
+                    if (
+                        job.exit_code is not None
+                        and is_transient_rejection(msg)
+                        and item.attempts < MAX_PUSH_ATTEMPTS
+                    ):
+                        delay = retry_delay(item.attempts)
+                        if job.id not in item.attempt_job_ids:
+                            item.attempt_job_ids.append(job.id)
+
+                        item.state = QueueState.PENDING
+                        item.job_id = None
+                        item.last_error = (
+                            f"Kaggle rejected the push "
+                            f"(attempt {item.attempts}): {msg}"
+                        )
+                        item.next_attempt_at = (
+                            now + timedelta(seconds=delay)
+                        ).isoformat()
+                    else:
+                        item.state = QueueState.FAILED
+                        item.job_id = job.id
+                        item.last_error = msg
+                        item.next_attempt_at = None
+
+                else:
+                    # A JobRecord exists, but the write-ahead marker proves
+                    # push_job was never invoked. Retrying is safe.
+                    msg = (
+                        "Worker stopped before Kaggle push was invoked; "
+                        "the staged job is safe to retry."
+                    )
+                    job.status = JobStatus.ERROR
+                    job.status_uncertain = False
+                    job.submission_phase = "not_invoked"
+                    job.error_message = job.error_message or msg
+                    self.runner.save_job(job)
+
+                    if job.id not in item.attempt_job_ids:
+                        item.attempt_job_ids.append(job.id)
+
+                    item.state = QueueState.PENDING
+                    item.job_id = None
+                    item.last_error = None
+                    item.next_attempt_at = None
+
             item.claimed_by = None
             self._update(item)
             fixed.append(item.id)
+
         self._ensure_chain_successors()
         return fixed
 
@@ -609,11 +838,21 @@ class JobQueue:
         self._notify_item(item, reason, job)
 
     def _notify_item(self, item: QueueItem, message: str, job: JobRecord | None) -> None:
+        # An uncertain push already emitted its dedicated job-level event.
+        # Do not send a duplicate generic ERROR for the same outcome.
+        if (
+            job is not None
+            and job.status == JobStatus.UNKNOWN
+            and job.status_uncertain
+            and job.submission_phase == "outcome_unknown"
+        ):
+            return
+
         notifier = self.runner.notifier
         if not notifier:
             return
         try:
-            from .notifications import NotificationEvent
+            from .notifications import NotificationEvent, job_version_context
             notifier.send(NotificationEvent(
                 event_type="ERROR",
                 message=f"Queued run {item.id} ({os.path.basename(item.options.get('notebook', ''))}) "
@@ -621,6 +860,7 @@ class JobQueue:
                 job_id=job.id if job else None,
                 kernel_slug=job.kernel_slug if job else None,
                 username=job.username if job else None,
+                **(job_version_context(job) if job else {}),
             ))
         except Exception:
             pass
@@ -695,6 +935,9 @@ class JobQueue:
                 verdict = self._check_stop_file(item, dep_jobs)
                 if verdict == "wait":
                     continue
+                if verdict == "failed":
+                    events.append({"item_id": item.id, "event": "failed", "reason": item.last_error})
+                    continue
                 if verdict == "stop":
                     events.append({"item_id": item.id, "event": "chain_finished",
                                    "reason": item.last_error})
@@ -719,6 +962,19 @@ class JobQueue:
         if prev is None:
             return "go"
         if not prev.output_dir:
+            if (
+                prev.auto_download
+                and self.downloads_enabled
+                and prev.account_id in self.skip_output_download_account_ids
+            ):
+                reason = (
+                    "Cannot inspect the chain stop-file for this MCP-backed account: "
+                    "the read-only MCP integration downloads selected ZIP files only "
+                    "and does not extract or bulk-download output directories. "
+                    "Use a CLI-backed account for stop-file chains."
+                )
+                self._fail(item, reason)
+                return "failed"
             if prev.auto_download and self.downloads_enabled and \
                     self.download_failures(prev.id) < self.max_download_attempts:
                 self._wait(item, f"Waiting for the outputs of {prev.id} to download "
@@ -755,6 +1011,19 @@ class JobQueue:
 
     def _bridge(self, jobs: list[JobRecord], account: Any) -> list[str]:
         """Upload each job's outputs as a private dataset of `account`. Returns dataset refs."""
+        for job in jobs:
+            output_dir = Path(job.output_dir) if job.output_dir else None
+            if (
+                (output_dir is None or not output_dir.is_dir())
+                and job.account_id in self.skip_output_download_account_ids
+            ):
+                raise QueueOutputUnavailableError(
+                    f"Cannot bridge outputs from MCP-backed account {job.account_id}: "
+                    "MCP supports downloading one selected ZIP without extraction, "
+                    "not the directory required for dataset bridging. Download and "
+                    "prepare the source directory manually first, or use a CLI-backed account."
+                )
+
         from .datasets import DatasetManager
 
         datasets = DatasetManager(self.runner)
@@ -785,6 +1054,9 @@ class JobQueue:
             if other:
                 try:
                     refs = self._bridge(other, account)
+                except QueueOutputUnavailableError as e:
+                    self._fail(item, str(e))
+                    return {"item_id": item.id, "event": "failed", "reason": str(e)}
                 except Exception as e:
                     # Nothing was pushed, so trying again later is safe.
                     item.attempts += 1
@@ -829,6 +1101,22 @@ class JobQueue:
 
         job = self.runner.push_job(job.id, accelerator=job.accelerator, timeout=item.max_runtime,
                                    notify_rejection=False)
+
+        # An ambiguous submission must never be reported as dispatched or
+        # automatically retried. Keep the JobRecord UNKNOWN for reconciliation.
+        if job.status == JobStatus.UNKNOWN or job.status_uncertain:
+            message = job.error_message or (
+                "Push outcome is unknown. Inspect Kaggle before retrying."
+            )
+            self._fail(item, message, job=job)
+            return {
+                "item_id": item.id,
+                "event": "failed",
+                "job_id": job.id,
+                "reason": message,
+                "outcome_uncertain": True,
+            }
+
         if job.status != JobStatus.ERROR:
             item.state, item.claimed_by, item.last_error = QueueState.DISPATCHED, None, None
             item.next_attempt_at = None

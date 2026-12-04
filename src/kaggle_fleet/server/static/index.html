@@ -70,7 +70,7 @@
     <div class="page-head">
       <div>
         <h2>Accounts</h2>
-        <p>Each account runs in its own sandbox. GPU hours are tracked from jobs launched here.</p>
+        <p>GPU and TPU quota is read from each Kaggle account. Running jobs are tracked by KaggleFleet.</p>
       </div>
       <div class="actions">
         <button class="btn" data-action="import"><svg class="icon"><use href="#i-import"/></svg>Import ~/.kaggle</button>
@@ -81,8 +81,8 @@
 
     <div class="stats">
       <div class="card stat"><div class="stat-label">Accounts</div><div class="stat-value" id="stat-accounts">0</div><div class="stat-note" id="stat-accounts-note">&nbsp;</div></div>
-      <div class="card stat"><div class="stat-label">GPU hours used · this week</div><div class="stat-value" id="stat-used">0</div><div class="stat-note" id="stat-used-note">tracked by KaggleFleet</div></div>
-      <div class="card stat"><div class="stat-label">GPU hours left · estimate</div><div class="stat-value" id="stat-left">0</div><div class="stat-note" id="stat-left-note">of 0 h weekly</div></div>
+      <div class="card stat"><div class="stat-label">GPU hours used · Kaggle this week</div><div class="stat-value" id="stat-used">0</div><div class="stat-note" id="stat-used-note">Kaggle quota source</div></div>
+      <div class="card stat"><div class="stat-label">GPU hours left · Kaggle</div><div class="stat-value" id="stat-left">0</div><div class="stat-note" id="stat-left-note">of 0 h weekly</div></div>
       <div class="card stat"><div class="stat-label">Running now</div><div class="stat-value" id="stat-running">0</div><div class="stat-note">queued or running jobs</div></div>
     </div>
 
@@ -104,11 +104,25 @@
     <div class="launch">
       <div>
         <div class="section-title">Notebooks</div>
+        <div class="nb-search">
+          <label for="nb-search" class="muted small">Search by notebook title</label>
+          <input id="nb-search" class="input" type="search"
+            placeholder="Type a notebook title..."
+            autocomplete="off" spellcheck="false">
+        </div>
+        <label for="nb-dir-input" class="muted small">Notebook folder (absolute path)</label>
+        <div style="display:flex;gap:8px;align-items:center;margin:8px 0;max-width:760px">
+          <input id="nb-dir-input" type="text" autocomplete="off" spellcheck="false"
+            placeholder="/path/to/your/notebooks"
+            style="flex:1;min-width:0;padding:10px 12px;border:1px solid #465164;border-radius:8px;background:#111827;color:#f9fafb">
+          <button type="button" class="btn" data-action="set-notebooks-dir">Apply &amp; rescan</button>
+        </div>
         <div class="nb-dir mono" id="nb-dir"></div>
         <div id="notebooks-list" class="nb-list"></div>
       </div>
 
       <form id="launch-form" class="card panel form" autocomplete="off">
+        <div class="panel-fields">
         <h3><svg class="icon-lg"><use href="#i-rocket"/></svg><span id="launch-heading">Run settings</span></h3>
 
         <div class="seg" id="launch-mode">
@@ -140,18 +154,24 @@
           </div>
           <div class="field">
             <label for="f-maxrun">Max run time (hours)</label>
-            <input id="f-maxrun" class="input" type="number" min="0.1" max="12" step="0.5" placeholder="12 (Kaggle limit)">
+            <input id="f-maxrun" class="input" type="number" min="0.1" max="12" step="0.1" placeholder="12 (Kaggle limit)">
           </div>
         </div>
 
         <div class="field">
-          <label for="f-title">Kernel title</label>
-          <input id="f-title" class="input" type="text" placeholder="auto from the notebook's first # heading">
+          <label for="f-title">Kernel title (Kaggle display name)</label>
+          <input id="f-title" class="input" type="text" placeholder="e.g. E2.1_baseline_fedavg_cifar100_200rounds_s44">
+          <div class="hint">Edit this name to distinguish a run, for example by adding _s44 for seed 44. The matching Kaggle slug is generated automatically.</div>
+        </div>
+        <div class="field mode-run-only">
+          <label for="f-version-label">Version name <span class="faint">(KaggleFleet label)</span></label>
+          <input id="f-version-label" class="input" type="text" maxlength="50" placeholder="e.g. CIFAR100_seed44_baseline">
+          <div class="hint">Saved in KaggleFleet and shown beside the detected Kaggle version. The Kaggle CLI Save &amp; Run All push does not set Kaggle.com's official Version Name; set that separately in Kaggle after submission.</div>
         </div>
         <div class="row-2">
           <div class="field">
-            <label for="f-slug">Kernel slug</label>
-            <input id="f-slug" class="input mono" type="text" placeholder="auto from notebook">
+            <label for="f-slug">Kernel slug (auto-generated)</label>
+            <input id="f-slug" class="input mono" type="text" placeholder="auto from kernel title" readonly>
           </div>
           <div class="field">
             <label for="f-datasets">Datasets</label>
@@ -234,13 +254,17 @@
 
         <div class="switches">
           <label class="switch">Internet access <input id="f-internet" type="checkbox" checked></label>
-          <label class="switch">Download outputs when finished <input id="f-download" type="checkbox" checked></label>
+          <label class="switch">Download outputs when finished <input id="f-download" type="checkbox"></label>
+          <div class="hint mode-run-only">Save &amp; Run All requires explicit output selection; automatic download is unavailable in this flow.</div>
           <label class="switch" title="Uploads a copy without saved cell outputs; your notebook file is not changed">Strip saved cell outputs before upload <input id="f-strip" type="checkbox"></label>
         </div>
 
         <div class="callout hidden" id="p100-note"><svg class="icon"><use href="#i-info"/></svg><span>P100 is retired on Kaggle; the run is placed on a replacement GPU.</span></div>
 
+        </div>
+        <div class="panel-footer">
         <button type="submit" class="btn btn-primary btn-block" id="btn-launch"><svg class="icon"><use href="#i-rocket"/></svg>Push &amp; run on Kaggle</button>
+        </div>
       </form>
     </div>
   </section>
@@ -407,6 +431,83 @@
   </section>
 </main>
 
+<!-- ========================== MODAL: RUN REVIEW ========================== -->
+<div id="review-modal" class="modal-bg hidden">
+  <div class="card modal wide">
+    <div class="modal-head">
+      <svg class="icon-lg"><use href="#i-rocket"/></svg>
+      <h3>Review Save &amp; Run All</h3>
+      <button class="btn btn-ghost icon-btn" data-close aria-label="Close review">
+        <svg class="icon"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div id="review-summary"></div>
+      <div class="section-title" style="margin-top:18px">Preflight checks</div>
+      <div id="review-checks" class="review-checks"></div>
+      <div id="review-result" class="callout hidden" role="status" aria-live="polite"></div>
+      <p class="hint" id="review-expiry"></p>
+      <div class="callout">
+        <svg class="icon"><use href="#i-info"/></svg>
+        <span>No Kaggle submission occurs until you explicitly confirm. Confirmation is single-use. If the outcome becomes uncertain, do not retry it.</span>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" data-close>Close</button>
+      <button class="btn hidden" id="btn-review-inspect" data-action="inspect-confirmation">Check confirmation state</button>
+      <button class="btn btn-primary" id="btn-review-confirm" data-action="confirm-run">Confirm Save &amp; Run All</button>
+    </div>
+  </div>
+</div>
+
+<!-- ====================== MODAL: UNKNOWN RUN RECONCILIATION ====================== -->
+<div id="reconcile-modal" class="modal-bg hidden">
+  <div class="card modal wide">
+    <div class="modal-head">
+      <svg class="icon-lg"><use href="#i-info"/></svg>
+      <h3>Reconcile Kaggle run</h3>
+      <button class="btn btn-ghost icon-btn" data-close aria-label="Close reconciliation">
+        <svg class="icon"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <form id="reconcile-form" class="modal-body form" autocomplete="off">
+      <div class="callout warn">
+        <svg class="icon"><use href="#i-info"/></svg>
+        <span>This is a manual evidence record, not a Kaggle lookup. Open the exact kernel on Kaggle, inspect its version history, and enter the version ID and state shown for that exact version. Do not use a newer or unrelated version.</span>
+      </div>
+      <div id="reconcile-target" class="review-hash"></div>
+      <div class="field">
+        <label for="reconcile-version">Exact Kaggle version ID</label>
+        <input id="reconcile-version" class="input mono" type="text" inputmode="numeric" pattern="[1-9][0-9]{0,31}" maxlength="32" required placeholder="Numeric script version ID">
+      </div>
+      <div class="field">
+        <label for="reconcile-status">Observed status for this exact version</label>
+        <select id="reconcile-status" class="input" required>
+          <option value="SUBMITTED">Submitted</option>
+          <option value="QUEUED">Queued</option>
+          <option value="RUNNING" selected>Running</option>
+          <option value="COMPLETE">Complete</option>
+          <option value="ERROR">Error</option>
+          <option value="CANCELLED">Cancelled</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="reconcile-note">Verification note (8–500 characters)</label>
+        <textarea id="reconcile-note" class="input" rows="3" minlength="8" maxlength="500" required placeholder="Where and when you checked the exact kernel/version and what Kaggle displayed"></textarea>
+      </div>
+      <label class="toggle-line">
+        <input id="reconcile-ack" type="checkbox" required>
+        I verified this exact kernel and version on Kaggle; the version ID and observed status above match that page.
+      </label>
+      <div class="hint">For operator-attested versions, automatic status refresh, logs, output download and kernel deletion stay disabled because the current Kaggle CLI commands address the latest kernel version rather than a pinned version.</div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary" id="btn-reconcile-submit">Record verification</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <!-- ============================ MODAL: LOGIN ============================ -->
 <div id="login-modal" class="modal-bg hidden">
   <div class="card modal">
@@ -545,6 +646,36 @@
     <div class="modal-foot">
       <span class="left mono" id="files-dir"></span>
       <a class="btn" id="files-report" target="_blank" rel="noopener"><svg class="icon"><use href="#i-report"/></svg>Run report</a>
+      <button class="btn" data-close>Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- ====================== MODAL: REMOTE KAGGLE OUTPUTS ====================== -->
+<div id="remote-outputs-modal" class="modal-bg hidden">
+  <div class="card modal wide">
+    <div class="modal-head">
+      <svg class="icon-lg"><use href="#i-download"/></svg>
+      <h3>Download Kaggle outputs</h3>
+      <span class="mono small faint" id="remote-outputs-job"></span>
+      <button class="btn btn-ghost icon-btn" data-close aria-label="Close outputs"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="callout" id="remote-outputs-meta">Loading the exact Kaggle version…</div>
+      <div class="row-2 hidden" id="remote-outputs-version-fallback" style="margin-top:12px">
+        <div class="field">
+          <label for="remote-outputs-version-input">Exact Kaggle version</label>
+          <input id="remote-outputs-version-input" class="input mono" type="number" min="1" step="1" placeholder="Version shown on Kaggle">
+        </div>
+        <div class="actions" style="align-items:flex-end">
+          <button class="btn" data-action="remote-outputs-load-version">Load version</button>
+        </div>
+      </div>
+      <div class="files-list" id="remote-outputs-list" style="margin-top:12px"></div>
+      <p class="hint" id="remote-outputs-location" style="margin-top:10px"></p>
+      <p class="hint">Only one explicitly selected ZIP is downloaded per action. Archives are not extracted; checkpoint files are not downloadable.</p>
+    </div>
+    <div class="modal-foot">
       <button class="btn" data-close>Close</button>
     </div>
   </div>

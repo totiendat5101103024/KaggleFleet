@@ -23,6 +23,21 @@ class JobStatus:
     ERROR = "ERROR"
     CANCELLED = "CANCELLED"
     DOWNLOADED = "DOWNLOADED"
+    UNKNOWN = "UNKNOWN"
+
+
+class OwnerType:
+    PERSONAL = "PERSONAL"
+    MEMBER = "MEMBER"
+
+
+class SourceMode:
+    LOCAL_WORKSPACE = "LOCAL_WORKSPACE"
+    KAGGLE_REMOTE = "KAGGLE_REMOTE"
+
+
+class ExecutionMode:
+    SAVE_AND_RUN_ALL = "SAVE_AND_RUN_ALL"
 
 
 @dataclass
@@ -37,6 +52,8 @@ class Account:
     status: str = "valid"  # 'valid', 'invalid', 'untested'
     quota_notes: str = "30h weekly GPU"
     notes: str = ""
+    owner_type: str = OwnerType.PERSONAL
+    enabled: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -54,6 +71,8 @@ class Account:
             status=data.get("status", "valid"),
             quota_notes=data.get("quota_notes", "30h weekly GPU"),
             notes=data.get("notes", ""),
+            owner_type=data.get("owner_type", OwnerType.PERSONAL),
+            enabled=bool(data.get("enabled", True)),
         )
 
 
@@ -68,6 +87,7 @@ class NotebookInfo:
     markdown_cells: int = 0
     file_size_bytes: int = 0
     last_modified: str = ""
+    relative_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -84,6 +104,7 @@ class NotebookInfo:
             markdown_cells=data.get("markdown_cells", 0),
             file_size_bytes=data.get("file_size_bytes", 0),
             last_modified=data.get("last_modified", ""),
+            relative_path=data.get("relative_path", ""),
         )
 
 
@@ -107,6 +128,7 @@ class RunOptions:
     strip_outputs: bool = False
     force: bool = False
     params: dict[str, Any] = field(default_factory=dict)   # injected into the staged notebook
+    version_label: str | None = None  # KaggleFleet display label; not sent to Kaggle
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -118,6 +140,7 @@ class RunOptions:
             account_id=data.get("account_id"),
             title=data.get("title"),
             slug=data.get("slug"),
+            version_label=data.get("version_label"),
             accelerator=data.get("accelerator", "NvidiaTeslaT4"),
             enable_gpu=data.get("enable_gpu", True),
             enable_tpu=data.get("enable_tpu", False),
@@ -154,6 +177,7 @@ class JobRecord:
     model_sources: list[str] = field(default_factory=list)
     status: str = JobStatus.SUBMITTED
     created_at: str = field(default_factory=utc_now_iso)
+    submitted_at: str | None = None
     started_at: str | None = None
     completed_at: str | None = None
     runtime_seconds: float | None = None   # execution time reported by Kaggle's logs
@@ -167,8 +191,32 @@ class JobRecord:
     download_dir: str | None = None        # where outputs go when downloaded unattended
     queue_item_id: str | None = None       # set when the job was started from `kfleet queue`
     params: dict[str, Any] = field(default_factory=dict)   # `--param` values injected into the notebook
+    strip_outputs: bool = False
     chain_index: int | None = None         # chunk number of a `--max-chains` run (1-based)
     stopped_at: str | None = None          # set by `kfleet run stop` (the kernel was deleted on Kaggle)
+    notebook_id: str | None = None
+    source_mode: str = SourceMode.LOCAL_WORKSPACE
+    source_hash: str | None = None
+    staged_notebook_hash: str | None = None
+    staged_metadata_hash: str | None = None
+    local_snapshot_path: str | None = None
+    remote_version_before: str | None = None
+    remote_version_after: str | None = None
+    remote_version_source: str | None = None
+    output_version_selected: str | None = None
+    execution_mode: str = ExecutionMode.SAVE_AND_RUN_ALL
+    confirmed_at: str | None = None
+    last_checked_at: str | None = None
+    status_uncertain: bool = False
+    notification_events: list[str] = field(default_factory=list)
+    submission_phase: str | None = None
+    push_invoked_at: str | None = None
+    reservation_id: str | None = None
+    # `kagglefleet` runs originate in this app; `external` runs were launched on Kaggle.
+    run_origin: str = "kagglefleet"
+    # Normalized Kaggle lastRunTime used to bind external status/log/output reads.
+    external_run_key: str | None = None
+    version_label: str | None = None  # KaggleFleet display label; not sent to Kaggle
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -184,6 +232,7 @@ class JobRecord:
             title=data.get("title", ""),
             notebook_path=data.get("notebook_path", ""),
             staging_path=data.get("staging_path", ""),
+            version_label=data.get("version_label"),
             accelerator=data.get("accelerator", "NvidiaTeslaT4"),
             enable_gpu=data.get("enable_gpu", True),
             enable_internet=data.get("enable_internet", True),
@@ -193,6 +242,7 @@ class JobRecord:
             model_sources=data.get("model_sources", []),
             status=data.get("status", JobStatus.SUBMITTED),
             created_at=data.get("created_at") or utc_now_iso(),
+            submitted_at=data.get("submitted_at"),
             started_at=data.get("started_at"),
             completed_at=data.get("completed_at"),
             runtime_seconds=data.get("runtime_seconds"),
@@ -206,8 +256,138 @@ class JobRecord:
             download_dir=data.get("download_dir"),
             queue_item_id=data.get("queue_item_id"),
             params=dict(data.get("params") or {}),
+            strip_outputs=bool(data.get("strip_outputs", False)),
             chain_index=data.get("chain_index"),
             stopped_at=data.get("stopped_at"),
+            notebook_id=data.get("notebook_id"),
+            source_mode=data.get("source_mode", SourceMode.LOCAL_WORKSPACE),
+            source_hash=data.get("source_hash"),
+            staged_notebook_hash=data.get("staged_notebook_hash"),
+            staged_metadata_hash=data.get("staged_metadata_hash"),
+            local_snapshot_path=data.get("local_snapshot_path"),
+            remote_version_before=data.get("remote_version_before"),
+            remote_version_after=data.get("remote_version_after"),
+            remote_version_source=data.get("remote_version_source"),
+            output_version_selected=data.get("output_version_selected"),
+            execution_mode=data.get("execution_mode", ExecutionMode.SAVE_AND_RUN_ALL),
+            confirmed_at=data.get("confirmed_at"),
+            last_checked_at=data.get("last_checked_at"),
+            status_uncertain=bool(data.get("status_uncertain", False)),
+            notification_events=list(data.get("notification_events") or []),
+            submission_phase=data.get("submission_phase"),
+            push_invoked_at=data.get("push_invoked_at"),
+            reservation_id=data.get("reservation_id"),
+            run_origin=data.get("run_origin", "kagglefleet"),
+            external_run_key=data.get("external_run_key"),
+        )
+
+
+
+@dataclass
+class RegisteredNotebook:
+    notebook_id: str
+    owner_type: str
+    source_mode: str
+    kaggle_username: str = ""
+    kernel_slug: str = ""
+    notebook_url: str = ""
+    account_id: str | None = None
+    local_path: str | None = None
+    dataset: str = ""
+    experiment_code: str = ""
+    seed: int | None = None
+    monitoring_enabled: bool = True
+    remote_version: str | None = None
+    last_local_hash: str | None = None
+    notes: str = ""
+    created_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RegisteredNotebook:
+        return cls(
+            notebook_id=data.get("notebook_id", ""),
+            owner_type=data.get("owner_type", OwnerType.PERSONAL),
+            source_mode=data.get("source_mode", SourceMode.LOCAL_WORKSPACE),
+            kaggle_username=data.get("kaggle_username", ""),
+            kernel_slug=data.get("kernel_slug", ""),
+            notebook_url=data.get("notebook_url", ""),
+            account_id=data.get("account_id"),
+            local_path=data.get("local_path"),
+            dataset=data.get("dataset", ""),
+            experiment_code=data.get("experiment_code", ""),
+            seed=data.get("seed"),
+            monitoring_enabled=bool(data.get("monitoring_enabled", True)),
+            remote_version=data.get("remote_version"),
+            last_local_hash=data.get("last_local_hash"),
+            notes=data.get("notes", ""),
+            created_at=data.get("created_at") or utc_now_iso(),
+            updated_at=data.get("updated_at") or utc_now_iso(),
+        )
+
+
+@dataclass
+class SourceSnapshot:
+    mode: str
+    source_hash: str
+    captured_at: str = field(default_factory=utc_now_iso)
+    snapshot_path: str | None = None
+    local_path: str | None = None
+    kaggle_username: str = ""
+    kernel_slug: str = ""
+    version: str | None = None
+    content_verified: bool = True
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SourceSnapshot:
+        return cls(
+            mode=data.get("mode", SourceMode.LOCAL_WORKSPACE),
+            source_hash=data.get("source_hash", ""),
+            captured_at=data.get("captured_at") or utc_now_iso(),
+            snapshot_path=data.get("snapshot_path"),
+            local_path=data.get("local_path"),
+            kaggle_username=data.get("kaggle_username", ""),
+            kernel_slug=data.get("kernel_slug", ""),
+            version=data.get("version"),
+            content_verified=bool(data.get("content_verified", True)),
+            note=data.get("note", ""),
+        )
+
+
+@dataclass
+class RunOutputRecord:
+    run_id: str
+    remote_file_name: str
+    local_file_path: str
+    destination_directory: str
+    remote_version: str | None = None
+    file_size: int = 0
+    checksum: str = ""
+    download_status: str = "DOWNLOADED"
+    downloaded_at: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RunOutputRecord:
+        return cls(
+            run_id=data.get("run_id", ""),
+            remote_file_name=data.get("remote_file_name", ""),
+            local_file_path=data.get("local_file_path", ""),
+            destination_directory=data.get("destination_directory", ""),
+            remote_version=data.get("remote_version"),
+            file_size=int(data.get("file_size", 0) or 0),
+            checksum=data.get("checksum", ""),
+            download_status=data.get("download_status", "DOWNLOADED"),
+            downloaded_at=data.get("downloaded_at") or utc_now_iso(),
         )
 
 

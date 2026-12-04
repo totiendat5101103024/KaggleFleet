@@ -191,7 +191,7 @@ class TestSweeps(Phase3Base):
         events = self.queue.dispatch_ready()
         self.assertEqual([e["event"] for e in events], ["dispatched", "dispatched"])
         jobs = [self.runner.get_job(e["job_id"]) for e in events]
-        self.assertEqual(sorted(j.kernel_slug for j in jobs), ["run-tune-lr-0-1", "run-tune-lr-0-2"])
+        self.assertEqual(sorted(j.kernel_slug for j in jobs), ["tune-lr-0-1", "tune-lr-0-2"])
         self.assertEqual({j.title for j in jobs}, {j.kernel_slug for j in jobs})
         self.assertEqual(sorted(j.params["lr"] for j in jobs), [0.1, 0.2])
         self.assertTrue(all(j.params["epochs"] == 3 for j in jobs))
@@ -465,7 +465,7 @@ class TestBridge(Phase3Base):
         ref = f"bob/{bridge_dataset_slug(job)}"
         self.assertEqual(ref, "bob/kfleet-alice-prepare")
         self.assertIn(ref, pushed.dataset_sources)
-        self.assertNotIn(job.kernel_id, pushed.kernel_sources)      # private kernel: not attachable
+        self.assertNotIn(job.kernel_id, pushed.kernel_sources)      # cross-account outputs are bridged as datasets
         self.assertEqual(self.runner.get_job(job.id).status, JobStatus.DOWNLOADED)
         self.assertEqual(self.kaggle.datasets[ref][0]["entries"], {"out.txt": True})
 
@@ -680,17 +680,46 @@ class TestApi(Phase3Base):
 
     def test_queue_and_runs_accept_params_and_chains(self):
         code, body = self.api.dispatch("POST", "/api/queue", body_data={
-            "notebook": "tune.ipynb", "params": {"lr": 0.3}, "max_chains": 2})
+            "notebook": "tune.ipynb",
+            "params": {"lr": 0.3},
+            "max_chains": 2,
+        })
         self.assertEqual(code, 201, body)
         self.assertEqual(body["item"]["options"]["params"], {"lr": 0.3})
         self.assertEqual(body["item"]["max_chains"], 2)
+
         code, body = self.api.dispatch("POST", "/api/queue", body_data={
-            "notebook": "tune.ipynb", "params": {"bad key": 1}})
+            "notebook": "tune.ipynb",
+            "params": {"bad key": 1},
+        })
         self.assertEqual(code, 400)
-        code, body = self.api.dispatch("POST", "/api/runs", body_data={
-            "notebook": "tune.ipynb", "max_chains": 2})
-        self.assertEqual(code, 201, body)
-        self.assertEqual(self.item(body["next_chunk"]).chain_parent, body["job"]["id"])
+
+        # Save & Run All is a single-run confirmation, not a chain.
+        code, body = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "tune.ipynb",
+            "max_chains": 2,
+            "auto_download": False,
+        })
+        self.assertEqual(code, 422, body)
+        self.assertIn("exactly one run", body["error"])
+
+        code, prepared = self.api.dispatch("POST", "/api/preflight", body_data={
+            "notebook": "tune.ipynb",
+            "max_chains": 1,
+            "params": {"lr": 0.3},
+            "auto_download": False,
+        })
+        self.assertEqual(code, 200, prepared)
+        self.assertTrue(prepared["ok"], prepared)
+
+        code, submitted = self.api.dispatch(
+            "POST",
+            f"/api/confirmations/{prepared['confirmation_id']}/confirm",
+            body_data={"token": prepared["token"]},
+        )
+        self.assertEqual(code, 201, submitted)
+        self.assertEqual(submitted["job"]["params"], {"lr": 0.3})
+        self.assertNotIn("next_chunk", submitted)
 
     def test_pipeline_endpoints(self):
         defn = {"name": "api", "stages": [{"id": "a", "notebook": "train.ipynb"},

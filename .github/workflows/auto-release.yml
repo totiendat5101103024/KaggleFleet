@@ -1,11 +1,17 @@
 name: Auto Release
 
+# Create a release tag only after the CI workflow passed for the latest main commit.
+# The tag push uses GITHUB_TOKEN, so it will not start release.yml via push-tags.
+# We explicitly dispatch release.yml after the tag is pushed.
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: [main]
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: auto-release
@@ -13,35 +19,63 @@ concurrency:
 
 jobs:
   tag:
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Read package version and release notes
         id: release
         shell: bash
+        env:
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
+          set -euo pipefail
+          git fetch origin +refs/heads/main:refs/remotes/origin/main --tags
+          current_main=$(git rev-parse refs/remotes/origin/main)
+          if [ "$current_main" != "$TESTED_SHA" ]; then
+            echo "::notice::Skipping auto-release because main advanced after this CI run."
+            echo "create_tag=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           version=$(python -c "import re,pathlib;print(re.search(r'__version__ = \"(.+?)\"', pathlib.Path('src/kaggle_fleet/__init__.py').read_text()).group(1))")
           tag="v$version"
-          notes="release-notes.md"
-          awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > "$notes"
-
-          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            test -s "$notes" || { echo "::error::No CHANGELOG.md section for $version"; exit 1; }
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
+          if git rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null; then
+            echo "::notice::Release tag $tag already exists; no new tag will be created."
+            echo "create_tag=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          notes="release-notes.md"
+          awk -v v="$version" '$0 ~ "^## \[" v "\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > "$notes"
+          test -s "$notes" || { echo "::error::No CHANGELOG.md section for $version"; exit 1; }
+          echo "create_tag=true" >> "$GITHUB_OUTPUT"
+
       - name: Create and push release tag
-        if: steps.release.outputs.exists == 'false'
+        if: steps.release.outputs.create_tag == 'true'
         env:
           TAG: ${{ steps.release.outputs.tag }}
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$TAG" -m "KaggleFleet $TAG"
           git push origin "$TAG"
+
+      - name: Dispatch release workflow
+        if: steps.release.outputs.create_tag == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh workflow run release.yml --ref main -f tag="$TAG"

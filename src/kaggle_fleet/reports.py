@@ -30,6 +30,7 @@ _STATUS_KEYS = {
     JobStatus.DOWNLOADED: "downloaded",
     JobStatus.ERROR: "error",
     JobStatus.CANCELLED: "cancelled",
+    JobStatus.SUBMITTED: "submitted",
     JobStatus.RUNNING: "running",
     JobStatus.QUEUED: "queued",
 }

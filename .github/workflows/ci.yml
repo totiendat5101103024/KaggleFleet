@@ -53,3 +53,24 @@ jobs:
       - run: python -m build
       - name: Wheel ships the web panel
         run: unzip -l dist/*.whl | grep -q "kaggle_fleet/server/static/index.html"
+
+  browser-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install project and Playwright
+        run: pip install -e ".[dev]" playwright
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: Configure Playwright Chromium executable
+        run: |
+          python - <<'PY' >> "$GITHUB_ENV"
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as playwright:
+              print(f"KAGGLEFLEET_CHROME={playwright.chromium.executable_path}")
+          PY
+      - name: Run real-browser end-to-end tests
+        run: pytest tests/test_browser_e2e.py -q

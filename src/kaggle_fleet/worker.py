@@ -50,7 +50,7 @@ MAX_DOWNLOAD_ATTEMPTS = 3
 # may be gone, and a re-pushed slug would return a different run's files.
 DOWNLOAD_WINDOW = timedelta(days=7)
 
-_ACTIVE = (JobStatus.QUEUED, JobStatus.RUNNING)
+_ACTIVE = (JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING)
 
 
 class WorkerBusyError(RuntimeError):
@@ -142,6 +142,10 @@ class FleetWorker:
         log: Callable[[str], None] | None = None,
         reload_notifier: bool = True,
         watchdog: bool = True,
+        status_provider: Any | None = None,
+        skip_auto_download_account_ids: tuple[str, ...] = (),
+        discover_external_runs: bool = False,
+        external_discovery_interval_seconds: int = 120,
     ) -> None:
         self.runner = runner
         self.storage = runner.storage
@@ -155,6 +159,18 @@ class FleetWorker:
         self.queue = JobQueue(runner)
         self.queue.downloads_enabled = auto_download
         self.queue.max_download_attempts = MAX_DOWNLOAD_ATTEMPTS
+        self.status_provider = status_provider
+        self.external_discovery = None
+        if discover_external_runs:
+            from .external_runs import ExternalRunDiscovery
+            self.external_discovery = ExternalRunDiscovery(
+                runner, interval_seconds=external_discovery_interval_seconds
+            )
+        self.skip_auto_download_account_ids = frozenset(
+            str(account_id).strip() for account_id in skip_auto_download_account_ids
+            if str(account_id).strip()
+        )
+        self.queue.skip_output_download_account_ids = self.skip_auto_download_account_ids
         self.watchdog = None
         if watchdog:
             from .watchdog import OpsWatchdog
@@ -251,6 +267,25 @@ class FleetWorker:
             from .notifications import get_notifier
             self.runner.notifier = get_notifier(self.base_dir / "notifications.json")
 
+        retry_notifications = getattr(self.runner, "retry_pending_notifications", None)
+        if callable(retry_notifications):
+            try:
+                # Retry durable notifications before discovering or polling more
+                # runs. A previous send may have failed while the laptop was
+                # offline or while Telegram/webhook was temporarily unavailable.
+                summary["notifications_retried"] = retry_notifications()
+            except Exception as exc:
+                summary["errors"].append(f"notification retry: {type(exc).__name__}")
+
+        if self.external_discovery is not None:
+            try:
+                discovery = self.external_discovery.scan()
+                summary["external_discovery"] = discovery
+                summary["errors"].extend(discovery.get("errors", []))
+            except Exception as exc:
+                summary["errors"].append(
+                    f"external discovery: {type(exc).__name__}"
+                )
         self._reconcile(summary)
         if self.auto_download:
             self._download_finished(summary)
@@ -272,12 +307,21 @@ class FleetWorker:
 
     def _reconcile(self, summary: dict[str, Any]) -> None:
         for job in self.runner.list_jobs(limit=100_000):
-            # A job without started_at was staged but never confirmed pushed; there is
-            # nothing on Kaggle to ask about (the queue's recover() settles those).
-            if job.status not in _ACTIVE or not job.started_at:
+            # An acknowledged submission is pollable before Kaggle confirms execution.
+            if job.status not in _ACTIVE:
+                continue
+            if (
+                not job.started_at
+                and job.submission_phase != "acknowledged"
+                and job.run_origin != "external"
+            ):
                 continue
             try:
-                updated = self.runner.check_status(job.id)
+                updated = (
+                    self.status_provider.check_status(job.id)
+                    if self.status_provider is not None
+                    else self.runner.check_status(job.id)
+                )
             except Exception as e:
                 summary["errors"].append(f"{job.id}: {e}")
                 continue
@@ -294,6 +338,7 @@ class FleetWorker:
             latest.setdefault(job.kernel_id, job.id)
         for job in jobs:
             if (job.status != JobStatus.COMPLETE or not job.auto_download or job.output_dir
+                    or job.account_id in self.skip_auto_download_account_ids
                     or latest.get(job.kernel_id) != job.id
                     or self._download_failures.get(job.id, 0) >= MAX_DOWNLOAD_ATTEMPTS):
                 continue
@@ -320,7 +365,7 @@ class FleetWorker:
         if not notifier or "RUN_REPORT" not in (getattr(notifier, "enabled_events", None) or []):
             return
         try:
-            from .notifications import NotificationEvent
+            from .notifications import NotificationEvent, job_version_context
             from .run_reports import build_run_report, summary_text
             job = self.runner.get_job(job_id)
             if job is None:
@@ -328,7 +373,8 @@ class FleetWorker:
             notifier.send(NotificationEvent(
                 event_type="RUN_REPORT", message=summary_text(build_run_report(self.runner, job)),
                 job_id=job.id, kernel_slug=job.kernel_slug, username=job.username,
-                kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}"))
+                kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}",
+                **job_version_context(job)))
         except Exception as e:  # a report must never break the loop
             self.log(f"run report for {job_id} failed: {e}")
 
