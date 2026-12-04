@@ -389,23 +389,104 @@ class TestWatchdog(Phase4Base):
         self.assertEqual(mode, 0o600)
         self.assertNotIn("k1", self.wd.path.read_text())
 
-    def test_digest_once_per_quota_week(self):
+    def test_digest_once_per_quota_week_uses_actual_kaggle_quota(self):
         from datetime import datetime, timezone
+
         _, reset = config.quota_window(datetime.now(timezone.utc))
+        # Fleet job estimates deliberately differ from the actual Kaggle quota.
         self.add_job(self.alice, status=JobStatus.COMPLETE, hours=3, runtime=3 * 3600)
-        used = self.runner.gpu_usage_by_account()[self.alice.id]["gpu_hours"]
-        early, due = reset - timedelta(hours=30), reset - timedelta(hours=2)
-        self.assertFalse(self.wd.digest_due(early))
-        self.assertTrue(self.wd.digest_due(due))
-        result = self.wd.send_digest(due)
+        snapshots = {
+            self.alice.id: {
+                "source": "kaggle", "status": "fresh", "fetched_at": "2026-12-04T00:00:00+00:00",
+                "resources": {"GPU": {
+                    "used_hours": 24.17, "remaining_hours": 5.83, "total_hours": 30.0,
+                    "refresh_at": "2026-12-05T00:00:00+00:00",
+                }}, "error": None,
+            },
+            self.bob.id: {
+                "source": "kaggle", "status": "fresh", "fetched_at": "2026-12-04T00:00:00+00:00",
+                "resources": {"GPU": {
+                    "used_hours": 7.5, "remaining_hours": 22.5, "total_hours": 30.0,
+                    "refresh_at": "2026-12-05T00:00:00+00:00",
+                }}, "error": None,
+            },
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: snapshots[account_id]
+        ) as actual_quota:
+            early, due = reset - timedelta(hours=30), reset - timedelta(hours=2)
+            self.assertFalse(self.wd.digest_due(early))
+            self.assertTrue(self.wd.digest_due(due))
+            result = self.wd.send_digest(due)
+
         self.assertTrue(result["sent"])
+        self.assertTrue(result["actual_quota_complete"])
+        self.assertEqual(result["available_accounts"], 2)
+        self.assertEqual(result["gpu_hours"], 31.7)
+        self.assertEqual(result["gpu_hours_left"], 28.3)
+        self.assertEqual(result["gpu_quota_hours"], 60.0)
+        self.assertEqual(actual_quota.call_count, 2)
         msg = self.events("QUOTA_DIGEST")[0].message
-        self.assertIn(f"@alice: {30 - used:.1f} h left", msg)
-        self.assertIn("@bob: 30.0 h left", msg)
+        self.assertIn("Actual Kaggle quota: 31.7 h used, 28.3 h remaining of 60.0 h", msg)
+        self.assertIn("@alice: 5.8 h left (24.2 used / 30.0 total)", msg)
+        self.assertIn("@bob: 22.5 h left (7.5 used / 30.0 total)", msg)
+        self.assertNotIn("estimated from runs launched through KaggleFleet", msg)
         self.assertFalse(self.wd.digest_due(due + timedelta(minutes=30)))
         self.assertEqual(self.wd.send_digest(due + timedelta(minutes=30))["sent"], False)
         self.assertTrue(self.wd.status(due)["digest"]["sent_this_week"])
         self.assertTrue(self.wd.digest_due(due + timedelta(days=7)))     # next week again
+
+    def test_digest_marks_unavailable_accounts_and_does_not_substitute_estimates(self):
+        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=3, runtime=3 * 3600)
+        snapshots = {
+            self.alice.id: {
+                "source": "kaggle", "status": "fresh", "fetched_at": "2026-12-04T00:00:00+00:00",
+                "resources": {"GPU": {
+                    "used_hours": 24.17, "remaining_hours": 5.83, "total_hours": 30.0,
+                    "refresh_at": "2026-12-05T00:00:00+00:00",
+                }}, "error": None,
+            },
+            self.bob.id: {
+                "source": "kaggle", "status": "unavailable", "fetched_at": None,
+                "resources": {}, "error": "Kaggle quota is currently unavailable.",
+            },
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: snapshots[account_id]
+        ):
+            digest = self.wd.build_digest()
+
+        self.assertFalse(digest["actual_quota_complete"])
+        self.assertEqual(digest["available_accounts"], 1)
+        self.assertEqual(digest["total_accounts"], 2)
+        self.assertEqual(digest["gpu_hours"], 24.2)
+        self.assertIn("for 1/2 account(s)", digest["message"])
+        self.assertIn("@bob: quota unavailable (unavailable)", digest["message"])
+        self.assertIn("totals are incomplete", digest["message"])
+        self.assertNotIn("3.0 used", digest["message"])
+
+    def test_digest_labels_stale_kaggle_quota_snapshots(self):
+        snapshots = {
+            self.alice.id: {
+                "source": "kaggle", "status": "stale", "fetched_at": "2026-12-03T00:00:00+00:00",
+                "resources": {"GPU": {
+                    "used_hours": 24.17, "remaining_hours": 5.83, "total_hours": 30.0,
+                }}, "error": "refresh failed",
+            },
+            self.bob.id: {
+                "source": "kaggle", "status": "stale", "fetched_at": "2026-12-03T00:00:00+00:00",
+                "resources": {"GPU": {
+                    "used_hours": 7.5, "remaining_hours": 22.5, "total_hours": 30.0,
+                }}, "error": "refresh failed",
+            },
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: snapshots[account_id]
+        ):
+            digest = self.wd.build_digest()
+
+        self.assertTrue(digest["actual_quota_complete"])
+        self.assertIn("stale Kaggle snapshot", digest["message"])
 
     def test_digest_without_notifier(self):
         self.runner.notifier = None
@@ -436,7 +517,8 @@ class TestWatchdog(Phase4Base):
         code, data = self.cli_json("watchdog", "digest")
         self.assertEqual(code, 0)
         self.assertFalse(data["sent"])
-        self.assertIn("Unused this week", data["message"])
+        self.assertIn("Actual Kaggle GPU quota is unavailable", data["message"])
+        self.assertIn("no fleet estimate was substituted", data["message"])
         code, data = self.cli_json("watchdog", "config")
         self.assertEqual(code, 1)
 

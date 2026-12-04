@@ -159,13 +159,19 @@
         </div>
 
         <div class="field">
-          <label for="f-title">Kernel title</label>
-          <input id="f-title" class="input" type="text" placeholder="auto from the notebook's first # heading">
+          <label for="f-title">Kernel title (Kaggle display name)</label>
+          <input id="f-title" class="input" type="text" placeholder="e.g. E2.1_baseline_fedavg_cifar100_200rounds_s44">
+          <div class="hint">Edit this name to distinguish a run, for example by adding _s44 for seed 44. The matching Kaggle slug is generated automatically.</div>
+        </div>
+        <div class="field mode-run-only">
+          <label for="f-version-label">Version name <span class="faint">(KaggleFleet label)</span></label>
+          <input id="f-version-label" class="input" type="text" maxlength="50" placeholder="e.g. CIFAR100_seed44_baseline">
+          <div class="hint">Saved in KaggleFleet and shown beside the detected Kaggle version. The Kaggle CLI Save &amp; Run All push does not set Kaggle.com's official Version Name; set that separately in Kaggle after submission.</div>
         </div>
         <div class="row-2">
           <div class="field">
-            <label for="f-slug">Kernel slug</label>
-            <input id="f-slug" class="input mono" type="text" placeholder="auto from notebook">
+            <label for="f-slug">Kernel slug (auto-generated)</label>
+            <input id="f-slug" class="input mono" type="text" placeholder="auto from kernel title" readonly>
           </div>
           <div class="field">
             <label for="f-datasets">Datasets</label>
@@ -271,33 +277,9 @@
         <p>Status is refreshed from Kaggle while a job is queued or running.</p>
       </div>
       <div class="actions filters">
-        <input id="jobs-search" class="input" type="search" placeholder="Search kernel, account, error…" aria-label="Search jobs">
-        <select id="jobs-filter" class="input" aria-label="Filter by account"><option value="">All accounts</option></select>
+        <select id="jobs-filter" class="input"><option value="">All accounts</option></select>
         <label class="toggle-line"><input type="checkbox" id="jobs-auto" checked>Auto-refresh</label>
         <button class="btn" data-action="reload-jobs"><svg class="icon"><use href="#i-refresh"/></svg>Refresh</button>
-      </div>
-    </div>
-
-    <div class="jobs-toolbar">
-      <div id="jobs-status" class="jobs-status" role="group" aria-label="Filter jobs by status">
-        <button type="button" class="jobs-status-button active" data-status="" data-count-key="all" aria-pressed="true">All <span data-count="all">0</span></button>
-        <button type="button" class="jobs-status-button" data-status="QUEUED,RUNNING,STAGING,SUBMITTED,UNKNOWN" data-count-key="active" aria-pressed="false">Active <span data-count="active">0</span></button>
-        <button type="button" class="jobs-status-button" data-status="COMPLETE,DOWNLOADED" data-count-key="succeeded" aria-pressed="false">Succeeded <span data-count="succeeded">0</span></button>
-        <button type="button" class="jobs-status-button" data-status="ERROR" data-count-key="ERROR" aria-pressed="false">Failed <span data-count="ERROR">0</span></button>
-        <button type="button" class="jobs-status-button" data-status="CANCELLED" data-count-key="CANCELLED" aria-pressed="false">Cancelled <span data-count="CANCELLED">0</span></button>
-      </div>
-      <div class="jobs-pager">
-        <label class="toggle-line" for="jobs-page-size">Rows
-          <select id="jobs-page-size" class="input jobs-page-size">
-            <option value="10">10</option>
-            <option value="25" selected>25</option>
-            <option value="50">50</option>
-            <option value="100">100</option>
-          </select>
-        </label>
-        <span id="jobs-range" class="small muted" aria-live="polite">0 jobs</span>
-        <button type="button" id="jobs-prev" class="btn btn-sm" disabled>‹ Prev</button>
-        <button type="button" id="jobs-next" class="btn btn-sm" disabled>Next ›</button>
       </div>
     </div>
 
@@ -664,6 +646,36 @@
     <div class="modal-foot">
       <span class="left mono" id="files-dir"></span>
       <a class="btn" id="files-report" target="_blank" rel="noopener"><svg class="icon"><use href="#i-report"/></svg>Run report</a>
+      <button class="btn" data-close>Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- ====================== MODAL: REMOTE KAGGLE OUTPUTS ====================== -->
+<div id="remote-outputs-modal" class="modal-bg hidden">
+  <div class="card modal wide">
+    <div class="modal-head">
+      <svg class="icon-lg"><use href="#i-download"/></svg>
+      <h3>Download Kaggle outputs</h3>
+      <span class="mono small faint" id="remote-outputs-job"></span>
+      <button class="btn btn-ghost icon-btn" data-close aria-label="Close outputs"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="callout" id="remote-outputs-meta">Loading the exact Kaggle version…</div>
+      <div class="row-2 hidden" id="remote-outputs-version-fallback" style="margin-top:12px">
+        <div class="field">
+          <label for="remote-outputs-version-input">Exact Kaggle version</label>
+          <input id="remote-outputs-version-input" class="input mono" type="number" min="1" step="1" placeholder="Version shown on Kaggle">
+        </div>
+        <div class="actions" style="align-items:flex-end">
+          <button class="btn" data-action="remote-outputs-load-version">Load version</button>
+        </div>
+      </div>
+      <div class="files-list" id="remote-outputs-list" style="margin-top:12px"></div>
+      <p class="hint" id="remote-outputs-location" style="margin-top:10px"></p>
+      <p class="hint">Only one explicitly selected ZIP is downloaded per action. Archives are not extracted; checkpoint files are not downloadable.</p>
+    </div>
+    <div class="modal-foot">
       <button class="btn" data-close>Close</button>
     </div>
   </div>

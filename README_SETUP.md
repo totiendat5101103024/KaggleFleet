@@ -19,6 +19,11 @@ This guide covers a personal/member installation. It installs KaggleFleet into a
 
 A local NVIDIA GPU is **not required**. Notebook execution happens on Kaggle; this computer hosts the CLI, Dashboard, worker and local state.
 
+> **Notebook visibility:** notebooks submitted through KaggleFleet's Save & Run All
+> flow are configured as **Public**. Do not submit API keys, credentials, private
+> datasets, confidential code or other information that must remain private.
+
+
 ## 2. Windows setup (through WSL 2)
 
 ### 2.1 Install WSL 2 and Ubuntu
@@ -313,3 +318,7 @@ The default notebook and output paths are relative to the working directory (`./
 - [Telegram Control Center and private Dashboard access](docs/telegram-control.md)
 - [Kaggle MCP integration](docs/kaggle-mcp-integration.md)
 - [REST API](docs/rest-api.md)
+
+## Windows setup
+
+[Windows setup (WSL 2)](docs/INSTALL_WINDOWS.md)

@@ -368,9 +368,12 @@ class JobQueue:
                 )
                 marker = "NEW" if item.id in new_ids else item.state
 
+                version_label = str(item.options.get("version_label") or "").strip()
+                version_text = f" | Version label: {version_label}" if version_label else ""
                 lines.append(
                     f"- {marker} | {notebook} | Account: {account_label} | "
                     f"Priority: {item.priority} | Queue ID: {item.id}{position_text}"
+                    f"{version_text}"
                 )
 
             hidden_new = max(0, len(newly_added) - 10)
@@ -849,7 +852,7 @@ class JobQueue:
         if not notifier:
             return
         try:
-            from .notifications import NotificationEvent
+            from .notifications import NotificationEvent, job_version_context
             notifier.send(NotificationEvent(
                 event_type="ERROR",
                 message=f"Queued run {item.id} ({os.path.basename(item.options.get('notebook', ''))}) "
@@ -857,6 +860,7 @@ class JobQueue:
                 job_id=job.id if job else None,
                 kernel_slug=job.kernel_slug if job else None,
                 username=job.username if job else None,
+                **(job_version_context(job) if job else {}),
             ))
         except Exception:
             pass

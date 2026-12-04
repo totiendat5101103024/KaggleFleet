@@ -256,7 +256,7 @@ class TestCliPhase1(unittest.TestCase):
         self.assertTrue(data["job"]["preflight_warnings"])
 
     def test_notify_config_never_prints_secrets(self):
-        token = "123456789:AAH-secret-token-value-abcdefghijklmn"
+        token = "123456789:TEST_ONLY_INVALID_TELEGRAM_TOKEN_000000"
         code, data = self.run_cli("notify", "telegram", "--bot-token", token, "--chat-id", "42", "--json")
         self.assertEqual(code, 0, data)
         code, data = self.run_cli("notify", "webhook", "https://hooks.slack.com/services/T0/B0/XYZSECRET",
@@ -359,7 +359,7 @@ class TestApiPhase1(Phase1Base):
 class TestNotifications(Phase1Base):
     def test_redact(self):
         text = ('push failed key=0123456789abcdef0123456789abcdef '
-                '{"token": "eyJhbGciOiJIUzI1NiJ9.abc"} bot 123456789:AAHabcdefghijklmnopqrstuvwxyz0123456')
+                '{"token": "eyJhbGciOiJIUzI1NiJ9.abc"} bot 123456789:TEST_ONLY_INVALID_TELEGRAM_TOKEN_000000')
         out = redact(text, ("mysecretvalue",))
         self.assertNotIn("0123456789abcdef", out)
         self.assertNotIn("eyJhbGci", out)
@@ -403,6 +403,45 @@ class TestNotifications(Phase1Base):
         self.assertEqual(n.send(NotificationEvent("DOWNLOADED", "x")), [])
         urlopen.assert_not_called()
 
+    def test_kaggle_version_context_is_rendered_for_telegram_and_discord_webhook(self):
+        notifier = Notifier(self.tmp / "hub" / "version-notifications.json")
+        notifier.configure_telegram("999:BOTTOKENSECRET", "42")
+        notifier.configure_webhook("https://discord.com/api/webhooks/1/WEBHOOKSECRET")
+        event = NotificationEvent(
+            event_type="RUNNING",
+            message="Kernel is running.",
+            job_id="job_44",
+            kernel_slug="cifar100-seed44",
+            username="alice",
+            kaggle_version="7",
+            version_label="CIFAR100_seed44_baseline",
+            version_source="push_ack",
+        )
+
+        with patch.object(
+            Notifier, "_post_telegram_json", return_value=(200, b'{"ok": true}')
+        ) as telegram_send, patch.object(
+            Notifier, "_post_json", return_value=(204, b"")
+        ) as webhook_send:
+            results = notifier.send(event)
+
+        self.assertEqual(
+            results,
+            [
+                {"channel": "telegram", "ok": True},
+                {"channel": "webhook", "ok": True},
+            ],
+        )
+        telegram_payload = telegram_send.call_args.args[1]
+        webhook_payload = webhook_send.call_args.args[1]
+        expected_version = "Kaggle version: 7"
+        expected_label = "KaggleFleet version label: CIFAR100_seed44_baseline"
+        for payload_text in (telegram_payload["text"], webhook_payload["content"], webhook_payload["text"]):
+            self.assertIn(expected_version, payload_text)
+            self.assertIn(expected_label, payload_text)
+        self.assertEqual(webhook_payload["kaggle_version"], "7")
+        self.assertEqual(webhook_payload["version_label"], "CIFAR100_seed44_baseline")
+
     @patch("urllib.request.urlopen")
     def test_webhook_failure_does_not_leak_url(self, urlopen):
         import urllib.error
@@ -438,10 +477,87 @@ class TestNotifications(Phase1Base):
         script = ("import json,os,sys; d=json.load(sys.stdin); "
                   f"d['env']=os.environ['KFLEET_EVENT']; open({str(out)!r},'w').write(json.dumps(d))")
         hook = CommandHook(f'"{sys.executable}" -c "{script}"', ["COMPLETE"])
-        self.assertTrue(hook.send(NotificationEvent("COMPLETE", "done; rm -rf /", job_id="j1"))["ok"])
+        event = NotificationEvent(
+            "COMPLETE", "done; rm -rf /", job_id="j1",
+            kaggle_version="7", version_label="CIFAR100_seed44_baseline",
+            version_source="push_ack",
+        )
+        self.assertTrue(hook.send(event)["ok"])
         data = json.loads(out.read_text())
         self.assertEqual((data["env"], data["job_id"], data["message"]), ("COMPLETE", "j1", "done; rm -rf /"))
+        self.assertEqual(data["kaggle_version"], "7")
+        self.assertEqual(data["version_label"], "CIFAR100_seed44_baseline")
         self.assertTrue(hook.send(NotificationEvent("ERROR", "x")).get("skipped"))
+
+    def test_lifecycle_notifications_include_kaggle_version_and_label(self):
+        notifier = MagicMock()
+        self.runner.notifier = notifier
+        job = self.add_job(self.alice, status=JobStatus.SUBMITTED, slug="cifar100-seed44")
+        job.submission_phase = "acknowledged"
+        job.remote_version_after = "7"
+        job.remote_version_source = "push_ack"
+        job.version_label = "CIFAR100_seed44_baseline"
+        self.runner.save_job(job)
+
+        self.runner.notify_status_transition(None, job)
+        pushed = notifier.send.call_args_list[-1].args[0]
+        self.assertEqual(pushed.event_type, "PUSHED")
+        self.assertEqual(pushed.kaggle_version, "7")
+        self.assertEqual(pushed.version_label, "CIFAR100_seed44_baseline")
+        self.assertIn("Kaggle version: 7", pushed.text())
+        self.assertIn("KaggleFleet version label: CIFAR100_seed44_baseline", pushed.text())
+
+        job = self.runner.get_job(job.id)
+        job.status = JobStatus.RUNNING
+        self.runner.save_job(job)
+        self.runner.notify_status_transition(JobStatus.SUBMITTED, job)
+        running = notifier.send.call_args_list[-1].args[0]
+        self.assertEqual(running.event_type, "RUNNING")
+        self.assertEqual(running.kaggle_version, "7")
+        self.assertEqual(running.version_label, "CIFAR100_seed44_baseline")
+
+        job = self.runner.get_job(job.id)
+        job.status = JobStatus.COMPLETE
+        self.runner.save_job(job)
+        self.runner.notify_status_transition(JobStatus.RUNNING, job)
+        complete = notifier.send.call_args_list[-1].args[0]
+        self.assertEqual(complete.event_type, "COMPLETE")
+        self.assertEqual(complete.kaggle_version, "7")
+        self.assertEqual(complete.version_label, "CIFAR100_seed44_baseline")
+
+    def test_run_report_notifications_keep_version_context(self):
+        from kaggle_fleet.worker import FleetWorker
+        from kaggle_fleet.cli import _send_report
+
+        notifier = MagicMock()
+        notifier.enabled_events = ["RUN_REPORT"]
+        self.runner.notifier = notifier
+        job = self.add_job(self.alice, status=JobStatus.COMPLETE, slug="report-seed44")
+        job.remote_version_after = "7"
+        job.remote_version_source = "push_ack"
+        job.version_label = "CIFAR100_seed44_baseline"
+        self.runner.save_job(job)
+
+        worker = FleetWorker(
+            self.runner, auto_download=False, dispatch=False,
+            reload_notifier=False, watchdog=False,
+        )
+        with patch("kaggle_fleet.run_reports.build_run_report", return_value={}), patch(
+            "kaggle_fleet.run_reports.summary_text", return_value="Run report summary"
+        ):
+            worker._send_run_report(job.id)
+        worker_event = notifier.send.call_args.args[0]
+        self.assertEqual(worker_event.event_type, "RUN_REPORT")
+        self.assertEqual(worker_event.kaggle_version, "7")
+        self.assertEqual(worker_event.version_label, "CIFAR100_seed44_baseline")
+
+        notifier.reset_mock()
+        _send_report(None, self.runner, "Manual run report", job=job)
+        cli_event = notifier.send.call_args.args[0]
+        self.assertEqual(cli_event.event_type, "RUN_REPORT")
+        self.assertEqual(cli_event.kaggle_version, "7")
+        self.assertEqual(cli_event.version_label, "CIFAR100_seed44_baseline")
+        self.assertTrue(notifier.send.call_args.kwargs["force"])
 
     def test_status_notifications_fire_once_per_transition(self):
         notifier = MagicMock()

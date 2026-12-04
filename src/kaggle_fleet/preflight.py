@@ -179,14 +179,26 @@ class PreflightChecker:
             raise PreflightError(
                 f"Notebook '{ref}' is neither registered nor found locally."
             ) from exc
+        # `inspect_notebook()` does not populate relative_path; it is only
+        # attached by `list_notebooks()`. Use the canonical path relative to
+        # the active workspace so two nested files with the same basename do
+        # not collapse to the same local notebook identity. Files outside the
+        # workspace use their absolute canonical path.
+        resolved_path = Path(info.path).expanduser().resolve()
+        workspace_root = Path(self.notebook_manager.notebooks_dir).expanduser().resolve()
+        try:
+            identity_path = resolved_path.relative_to(workspace_root).as_posix()
+        except ValueError:
+            identity_path = resolved_path.as_posix()
+
         entry = RegisteredNotebook(
-            notebook_id=f"local:{info.relative_path or info.name}",
+            notebook_id=f"local:{identity_path}",
             owner_type=OwnerType.PERSONAL,
             source_mode=SourceMode.LOCAL_WORKSPACE,
-            local_path=info.path,
+            local_path=str(resolved_path),
             kernel_slug=info.slug,
         )
-        return entry, info.path
+        return entry, str(resolved_path)
 
     # -- checks ------------------------------------------------------------
     def run(
@@ -197,6 +209,9 @@ class PreflightChecker:
         accelerator: str | None = None,
         dataset_sources: list[str] | None = None,
         slug: str | None = None,
+        allow_parallel_variants: bool = False,
+        legacy_slug: str | None = None,
+        params: dict[str, Any] | None = None,
     ) -> PreflightResult:
         entry, local_path = self.resolve(notebook_ref)
         requested_acc = config.normalize_accelerator(accelerator or "NvidiaTeslaT4")
@@ -239,7 +254,15 @@ class PreflightChecker:
         )
         kernel_id = f"{username}/{effective_slug}" if effective_slug else ""
 
-        active = self._active_run(kernel_id, entry, checks)
+        active = self._active_run(
+            kernel_id,
+            entry,
+            checks,
+            allow_parallel_variants=allow_parallel_variants,
+            legacy_kernel_id=(f"{username}/{legacy_slug}" if legacy_slug else None),
+            source_hash=snapshot.source_hash if snapshot is not None else None,
+            params=params or {},
+        )
         self._check_quota(account_id, checks)
 
         if entry.owner_type == OwnerType.MEMBER:
@@ -410,6 +433,11 @@ class PreflightChecker:
         kernel_id: str,
         entry: RegisteredNotebook,
         checks: list[Check],
+        *,
+        allow_parallel_variants: bool = False,
+        legacy_kernel_id: str | None = None,
+        source_hash: str | None = None,
+        params: dict[str, Any] | None = None,
     ) -> str | None:
         try:
             jobs = self.runner.list_jobs_strict(limit=10_000)
@@ -428,8 +456,27 @@ class PreflightChecker:
             if not active:
                 continue
             same_kernel = bool(kernel_id and job.kernel_id == kernel_id)
-            same_notebook = bool(entry.notebook_id and job.notebook_id == entry.notebook_id)
-            if same_kernel or same_notebook:
+            same_notebook = bool(
+                entry.notebook_id and job.notebook_id == entry.notebook_id
+            )
+            legacy_notebook_match = same_notebook and not job.kernel_id
+            same_legacy_target = bool(
+                legacy_kernel_id and job.kernel_id == legacy_kernel_id
+            )
+            same_legacy_configuration = same_legacy_target and (
+                not job.source_hash
+                or not source_hash
+                or (
+                    job.source_hash == source_hash
+                    and dict(job.params or {}) == dict(params or {})
+                )
+            )
+            if (
+                same_kernel
+                or legacy_notebook_match
+                or same_legacy_configuration
+                or (same_notebook and not allow_parallel_variants)
+            ):
                 checks.append(Check(
                     "active_run", "fail",
                     f"Job '{job.id}' is {job.status}"
@@ -441,14 +488,32 @@ class PreflightChecker:
         for reservation in pending:
             if reservation.get("status") != "submitting":
                 continue
-            same_kernel = bool(
-                kernel_id and reservation.get("kernel_id") == kernel_id
-            )
+            reservation_kernel = str(reservation.get("kernel_id") or "").strip()
+            same_kernel = bool(kernel_id and reservation_kernel == kernel_id)
             same_notebook = bool(
                 entry.notebook_id
                 and reservation.get("notebook_id") == entry.notebook_id
             )
-            if same_kernel or same_notebook:
+            legacy_notebook_match = same_notebook and not reservation_kernel
+            same_legacy_target = bool(
+                legacy_kernel_id and reservation_kernel == legacy_kernel_id
+            )
+            reservation_source_hash = reservation.get("source_hash")
+            reservation_params = (reservation.get("options") or {}).get("params") or {}
+            same_legacy_configuration = same_legacy_target and (
+                not reservation_source_hash
+                or not source_hash
+                or (
+                    reservation_source_hash == source_hash
+                    and dict(reservation_params) == dict(params or {})
+                )
+            )
+            if (
+                same_kernel
+                or legacy_notebook_match
+                or same_legacy_configuration
+                or (same_notebook and not allow_parallel_variants)
+            ):
                 confirmation_id = str(reservation.get("confirmation_id", "unknown"))
                 checks.append(Check(
                     "active_run", "fail",

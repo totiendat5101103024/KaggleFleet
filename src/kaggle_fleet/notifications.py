@@ -109,6 +109,9 @@ class NotificationEvent:
     username: str | None = None
     kernel_url: str | None = None
     timestamp: str = field(default_factory=utc_now_iso)
+    kaggle_version: str | None = None
+    version_label: str | None = None
+    version_source: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -122,10 +125,42 @@ class NotificationEvent:
             lines.append(f"Account: {self.username}")
         if self.job_id:
             lines.append(f"Job: {self.job_id}")
+        if self.kaggle_version:
+            version_title = (
+                "Operator-verified Kaggle version"
+                if self.version_source == "operator_attestation"
+                else "Kaggle version"
+            )
+            lines.append(f"{version_title}: {self.kaggle_version}")
+        if self.version_label:
+            lines.append(f"KaggleFleet version label: {self.version_label}")
+        elif not self.kaggle_version:
+            lines.append("Kaggle version: not confirmed")
         lines += ["", self.message]
         if self.kernel_url:
             lines.append(self.kernel_url)
         return "\n".join(lines)
+
+
+def job_version_context(job: Any) -> dict[str, str | None]:
+    """Return safe, persisted version context for a job-linked notification."""
+    raw_source = getattr(job, "remote_version_source", None)
+    version_source = str(raw_source).strip() if raw_source is not None else None
+    if not version_source:
+        version_source = None
+    raw_version = getattr(job, "remote_version_after", None)
+    kaggle_version = str(raw_version).strip() if raw_version is not None else None
+    if not kaggle_version or version_source not in {"push_ack", "operator_attestation"}:
+        kaggle_version = None
+    raw_label = getattr(job, "version_label", None)
+    version_label = str(raw_label).strip() if raw_label is not None else None
+    if not version_label:
+        version_label = None
+    return {
+        "kaggle_version": kaggle_version,
+        "version_label": version_label,
+        "version_source": version_source,
+    }
 
 
 def _mask_url(url: str) -> str:
@@ -159,6 +194,9 @@ class CommandHook:
             "KFLEET_KERNEL_SLUG": event.kernel_slug or "",
             "KFLEET_USERNAME": event.username or "",
             "KFLEET_KERNEL_URL": event.kernel_url or "",
+            "KFLEET_KAGGLE_VERSION": event.kaggle_version or "",
+            "KFLEET_VERSION_LABEL": event.version_label or "",
+            "KFLEET_VERSION_SOURCE": event.version_source or "",
             "KFLEET_MESSAGE": data["message"],
         })
         try:

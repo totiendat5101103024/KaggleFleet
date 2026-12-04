@@ -38,7 +38,7 @@ class FakeAdapter:
 
 class TestExperimentApi(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.notebooks_dir = self.tmp / "notebooks" / "current"
         self.notebooks_dir.mkdir(parents=True)
 
@@ -122,6 +122,7 @@ class TestExperimentApi(unittest.TestCase):
 
     def test_preflight_confirm_preserves_options_and_transformed_hash(self):
         status, payload = self.preflight(
+            version_label="CIFAR100_seed44_baseline",
             competition_sources=["owner/competition"],
             kernel_sources=["owner/source-kernel"],
             model_sources=["owner/model"],
@@ -135,6 +136,7 @@ class TestExperimentApi(unittest.TestCase):
 
         record = self.api.controller.get(payload["confirmation_id"])
         options = record["options"]
+        self.assertEqual(options["version_label"], "CIFAR100_seed44_baseline")
         self.assertEqual(options["competition_sources"], ["owner/competition"])
         self.assertEqual(options["kernel_sources"], ["owner/source-kernel"])
         self.assertEqual(options["model_sources"], ["owner/model"])
@@ -158,6 +160,7 @@ class TestExperimentApi(unittest.TestCase):
 
         job = self.runner.get_job(result["job"]["id"])
         self.assertEqual(job.params, options["params"])
+        self.assertEqual(job.version_label, "CIFAR100_seed44_baseline")
         self.assertTrue(job.strip_outputs)
         self.assertEqual(job.source_mode, SourceMode.LOCAL_WORKSPACE)
         self.assertIsNotNone(job.source_hash)
@@ -469,6 +472,47 @@ class TestExperimentApi(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         self.assertTrue((destination / "metrics.zip").is_file())
         self.assertEqual(payload["record"]["remote_version"], "7")
+
+    def test_download_zip_route_uses_safe_per_job_directory_when_destination_omitted(self):
+        import zipfile
+        from kaggle_fleet.output_manager import RemoteOutput
+
+        job = JobRecord(
+            id="job_zip_default", account_id=self.account.id, username="api-test-user",
+            kernel_slug="api-test-default-dir", kernel_id="api-test-user/api-test-default-dir",
+            title="ZIP default destination test", notebook_path="", staging_path="",
+            status=JobStatus.COMPLETE, remote_version_after="11",
+            remote_version_source="push_ack",
+        )
+        self.runner.save_job(job)
+
+        class FakeOutputAdapter:
+            def list_outputs(inner_self, selected_job, version):
+                return [RemoteOutput("metrics.zip", 128)]
+
+            def download_output_zip(inner_self, selected_job, version, remote_name, destination):
+                with zipfile.ZipFile(destination, "w") as archive:
+                    archive.writestr("metrics.json", "{}")
+                return destination
+
+        self.api.output_manager.adapter = FakeOutputAdapter()
+        status, listing = self.api.dispatch("GET", f"/api/runs/{job.id}/outputs")
+        self.assertEqual(status, 200, listing)
+        expected_dir = self.runner.outputs_dir / job.kernel_slug
+        self.assertEqual(Path(listing["destination_directory"]), expected_dir)
+
+        status, payload = self.api.dispatch(
+            "POST",
+            f"/api/runs/{job.id}/download-zip",
+            body_data={"zip": "metrics.zip", "version": "11"},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue((expected_dir / "metrics.zip").is_file())
+        self.assertEqual(payload["record"]["remote_version"], "11")
+        self.assertEqual(
+            Path(payload["record"]["local_file_path"]),
+            expected_dir / "metrics.zip",
+        )
 
     def test_legacy_direct_run_endpoint_remains_disabled(self):
         status, payload = self.api.dispatch(

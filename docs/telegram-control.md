@@ -12,6 +12,13 @@ KaggleFleet supports two Telegram directions:
 
 The Telegram receiver and run worker are separate threads owned by the same `kfleet serve` process. The receiver is read-only; it is not a remote job-control shell.
 
+Job-linked lifecycle messages include a Kaggle version only when confirmed, plus
+the optional KaggleFleet Version Label. The same version context is included in
+the generic webhook payload used for Discord-compatible webhooks. The label is
+local KaggleFleet metadata, not Kaggle.com's official Version Name; see
+[Job Version Labels](version-labels.md).
+
+
 No Telegram SDK is required; the integration uses the Python standard-library HTTP client.
 
 ## 2. Initial setup
@@ -95,18 +102,93 @@ The worker calls `retry_pending_notifications()` at the beginning of each tick, 
 
 The outbox improves recovery across temporary outages and service restarts but does not provide exactly-once delivery. If Telegram accepts a message and the response is lost before local success is persisted, a retry can produce a duplicate.
 
-## 8. Optional private Dashboard access
+## 8. Optional private Dashboard access through Tailscale
 
-For access from another authorized device, use an approved private
-network gateway such as Tailscale Serve in tailnet-only mode.
+KaggleFleet only sends a Dashboard URL to Telegram when
+`KAGGLE_FLEET_DASHBOARD_URL` contains a valid HTTPS URL. Do not use `localhost`
+or `127.0.0.1` for a phone link.
 
-Keep the Dashboard bound to localhost. Configure the exact approved
-hostname using `kfleet serve --allow-host HOSTNAME`. This option is
-a Host-header allow-list, not user authentication.
+For private mobile access, an operator can use **Tailscale Serve** to proxy HTTPS
+to the loopback Dashboard:
 
-Do not use Tailscale Funnel or expose port 8080 to the public Internet.
-Keep deployment-specific hostnames, device names, usernames, local
-paths, process IDs and systemd configuration in private operator notes.
+```bash
+sudo tailscale serve --bg http://127.0.0.1:8080
+sudo tailscale serve status
+```
 
-See [AGENT_SERVER_SETUP.md](AGENT_SERVER_SETUP.md) for general deployment
-guidance.
+Keep the service tailnet-only. Do not use Tailscale Funnel, public port
+forwarding, or an unauthenticated public reverse proxy. The Dashboard has no
+built-in authentication; `--allow-host` validates the Host header but is not
+an authentication mechanism.
+
+Set the URL and allow-list to the operator's own MagicDNS hostname. For example,
+replace `your-device.your-tailnet.ts.net` with the actual hostname assigned by
+the operator's tailnet:
+
+```ini
+[Service]
+Environment="KAGGLE_FLEET_DASHBOARD_URL=https://your-device.your-tailnet.ts.net"
+```
+
+Start KaggleFleet with the matching `--allow-host` value, while retaining the
+member's existing service options:
+
+```bash
+kfleet serve --allow-host your-device.your-tailnet.ts.net
+```
+
+Verify the approved Host header locally:
+
+```bash
+curl -sS -i \\
+  -H 'Host: your-device.your-tailnet.ts.net' \\
+  http://127.0.0.1:8080/api/status
+```
+
+The server machine, Tailscale daemon, Serve mapping and KaggleFleet service must
+remain online for the phone to reach the Dashboard. A service restart reloads
+the Telegram receiver, worker and Dashboard URL environment. Before restarting,
+check for active or queued runs. Do not start a second worker for the same state
+directory.
+
+### Dashboard troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Telegram notification has no Dashboard button | Confirm `KAGGLE_FLEET_DASHBOARD_URL` is configured and uses HTTPS |
+| Dashboard opens but says `Server unreachable` | Confirm `--allow-host` matches the hostname and the Host-header probe returns HTTP 200 |
+| Phone cannot connect | Confirm the phone and server are on the same tailnet, Serve is active, and the local Dashboard returns HTTP 200 |
+| Dashboard is offline when the server is off | Expected: Serve proxies to a local service, so the server and KaggleFleet must be running |
+
+## 9. Useful operational checks
+
+```bash
+# Telegram receiver and worker are threads inside the same service process
+systemctl --user is-active kagglefleet.service
+systemctl --user show --no-pager kagglefleet.service -p MainPID -p ExecStart
+
+# Tailnet device list and private Serve mapping
+tailscale status
+sudo tailscale serve status
+
+# Check local Dashboard API through the operator's approved Tailscale Host header
+curl -sS -i \\
+  -H 'Host: your-device.your-tailnet.ts.net' \\
+  http://127.0.0.1:8080/api/status | head -n 15
+```
+
+A service restart reloads the Telegram receiver, worker and Dashboard URL environment. Before restarting, check for active or queued runs. Do not start a second worker for the same state directory.
+
+## 10. Deployment validation checklist
+
+Validate each channel separately; a successful Dashboard response does not prove
+that Telegram polling or webhook delivery is available.
+
+- `systemctl --user is-active kagglefleet.service` reports `active`.
+- `curl http://127.0.0.1:8080/api/status` returns HTTP 200 locally.
+- `kfleet notify test` reports the expected result for each configured channel.
+- A new test Job emits the expected lifecycle events and includes only a confirmed
+  Kaggle version number plus its optional KaggleFleet Version Label.
+- Telegram polling diagnostics are checked independently from outgoing
+  `sendMessage` delivery; temporary network failures do not prove that webhook
+  delivery failed.

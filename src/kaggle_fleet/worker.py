@@ -365,7 +365,7 @@ class FleetWorker:
         if not notifier or "RUN_REPORT" not in (getattr(notifier, "enabled_events", None) or []):
             return
         try:
-            from .notifications import NotificationEvent
+            from .notifications import NotificationEvent, job_version_context
             from .run_reports import build_run_report, summary_text
             job = self.runner.get_job(job_id)
             if job is None:
@@ -373,7 +373,8 @@ class FleetWorker:
             notifier.send(NotificationEvent(
                 event_type="RUN_REPORT", message=summary_text(build_run_report(self.runner, job)),
                 job_id=job.id, kernel_slug=job.kernel_slug, username=job.username,
-                kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}"))
+                kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}",
+                **job_version_context(job)))
         except Exception as e:  # a report must never break the loop
             self.log(f"run report for {job_id} failed: {e}")
 

@@ -220,6 +220,146 @@ class TestController(_Base):
         self.assertEqual(job.account_id, self.account.id)
         self.assertTrue(job.auto_routed)
 
+    def test_prefilled_default_title_still_generates_distinct_config_variants(self):
+        # The browser pre-fills Kernel title with the notebook filename stem.
+        # Sending that unchanged title must not disable config fingerprinting.
+        default_title = self.nb_path.stem
+        first = self.controller.prepare(
+            self.entry.notebook_id,
+            title=default_title,
+            params={"seed": 42},
+        )
+        self.assertTrue(first["ok"], first)
+        first_job = self.controller.confirm(
+            first["confirmation_id"], token=first["token"]
+        )
+
+        second = self.controller.prepare(
+            self.entry.notebook_id,
+            title=default_title,
+            params={"seed": 43},
+        )
+        self.assertTrue(second["ok"], second)
+        self.assertNotEqual(
+            first["preflight"]["kernel_id"],
+            second["preflight"]["kernel_id"],
+        )
+        second_job = self.controller.confirm(
+            second["confirmation_id"], token=second["token"]
+        )
+        self.assertNotEqual(first_job.kernel_slug, second_job.kernel_slug)
+        self.assertNotEqual(first_job.download_dir, second_job.download_dir)
+
+        duplicate = self.controller.prepare(
+            self.entry.notebook_id,
+            title=default_title,
+            params={"seed": 43},
+        )
+        self.assertFalse(duplicate["ok"], duplicate)
+        active = next(
+            check for check in duplicate["preflight"]["checks"]
+            if check["name"] == "active_run"
+        )
+        self.assertEqual(active["status"], "fail")
+
+    def test_long_default_title_variant_slug_stays_within_kaggle_limit(self):
+        title = "E2.1_baseline_fedavg_cifar100_200rounds"
+        notebook_path = self.tmp / "current" / f"{title}.ipynb"
+        _notebook(notebook_path, title=title)
+        entry = self.registry.register(
+            owner_type=OwnerType.PERSONAL,
+            source_mode=SourceMode.LOCAL_WORKSPACE,
+            local_path=notebook_path,
+            experiment_code="E2.1",
+            seed=44,
+        )
+
+        payload = self.controller.prepare(
+            entry.notebook_id,
+            title=title,
+            params={"seed": 44},
+        )
+        self.assertTrue(payload["ok"], payload)
+        slug = payload["preflight"]["kernel_id"].rsplit("/", 1)[-1]
+        self.assertLessEqual(len(slug), 50)
+        self.assertRegex(slug, r"^[a-z0-9][a-z0-9-]{1,49}$")
+
+        job = self.controller.confirm(
+            payload["confirmation_id"], token=payload["token"]
+        )
+        self.assertEqual(job.kernel_slug, slug)
+
+    def test_custom_kernel_title_suffix_is_preserved_in_job_and_kaggle_metadata(self):
+        custom_title = f"{self.nb_path.stem}_s44"
+        payload = self.controller.prepare(
+            self.entry.notebook_id,
+            title=custom_title,
+            params={"seed": 44},
+        )
+        self.assertTrue(payload["ok"], payload)
+        self.assertEqual(
+            payload["preflight"]["kernel_id"],
+            "alice/run-s44",
+        )
+
+        job = self.controller.confirm(
+            payload["confirmation_id"], token=payload["token"]
+        )
+        self.assertEqual(job.title, custom_title)
+        self.assertEqual(job.kernel_slug, "run-s44")
+        metadata_path = Path(job.staging_path) / "kernel-metadata.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        self.assertEqual(metadata["title"], custom_title)
+        self.assertEqual(metadata["id"], "alice/run-s44")
+
+    def test_same_notebook_allows_different_seed_variants_with_distinct_kernel_and_output_dirs(self):
+        first = self.controller.prepare(self.entry.notebook_id, params={"seed": 42})
+        self.assertTrue(first["ok"], first)
+        first_job = self.controller.confirm(first["confirmation_id"], token=first["token"])
+        self.assertEqual(first_job.status, JobStatus.RUNNING)
+
+        second = self.controller.prepare(self.entry.notebook_id, params={"seed": 43})
+        self.assertTrue(second["ok"], second)
+        first_kernel = first["preflight"]["kernel_id"]
+        second_kernel = second["preflight"]["kernel_id"]
+        self.assertNotEqual(first_kernel, second_kernel)
+
+        second_job = self.controller.confirm(second["confirmation_id"], token=second["token"])
+        self.assertEqual(second_job.status, JobStatus.RUNNING)
+        self.assertNotEqual(first_job.kernel_id, second_job.kernel_id)
+        self.assertNotEqual(first_job.kernel_slug, second_job.kernel_slug)
+        self.assertNotEqual(first_job.download_dir, second_job.download_dir)
+        self.assertEqual(len(self.adapter.calls), 2)
+
+        duplicate = self.controller.prepare(self.entry.notebook_id, params={"seed": 43})
+        self.assertFalse(duplicate["ok"], duplicate)
+        active = next(
+            check for check in duplicate["preflight"]["checks"]
+            if check["name"] == "active_run"
+        )
+        self.assertEqual(active["status"], "fail")
+
+    def test_same_notebook_source_edit_generates_a_distinct_parallel_run_target(self):
+        first = self.controller.prepare(self.entry.notebook_id)
+        self.assertTrue(first["ok"], first)
+        first_job = self.controller.confirm(first["confirmation_id"], token=first["token"])
+        self.assertEqual(first_job.status, JobStatus.RUNNING)
+
+        notebook = json.loads(self.nb_path.read_text(encoding="utf-8"))
+        notebook["cells"][1]["source"] = ["SEED = 44\n", "print(SEED)\n"]
+        self.nb_path.write_text(json.dumps(notebook), encoding="utf-8")
+
+        second = self.controller.prepare(self.entry.notebook_id)
+        self.assertTrue(second["ok"], second)
+        self.assertNotEqual(
+            first["preflight"]["kernel_id"],
+            second["preflight"]["kernel_id"],
+        )
+        second_job = self.controller.confirm(second["confirmation_id"], token=second["token"])
+        self.assertEqual(second_job.status, JobStatus.RUNNING)
+        self.assertNotEqual(first_job.download_dir, second_job.download_dir)
+        self.assertEqual(len(self.adapter.calls), 2)
+
     def test_missing_confirmation_token_is_refused(self):
         payload = self.controller.prepare(self.entry.notebook_id)
         confirmation_id = payload["confirmation_id"]
@@ -336,7 +476,7 @@ class TestController(_Base):
                     metadata = json.loads(
                         metadata_path.read_text(encoding="utf-8")
                     )
-                    metadata["is_private"] = "false"
+                    metadata["is_private"] = "true"
                     metadata_path.write_text(
                         json.dumps(metadata, indent=2), encoding="utf-8"
                     )
@@ -430,6 +570,28 @@ class TestController(_Base):
             self.controller.confirm(confirmation_id, token=token)
         self.assertEqual(len(self.adapter.calls), 1)
 
+    def test_version_label_is_persisted_on_job_but_not_sent_as_kernel_config(self):
+        payload = self.controller.prepare(
+            self.entry.notebook_id, version_label="CIFAR100_seed44_baseline"
+        )
+        self.assertTrue(payload["ok"], payload)
+        stored = self.controller.get(payload["confirmation_id"])
+        self.assertEqual(stored["options"]["version_label"], "CIFAR100_seed44_baseline")
+
+        job = self.controller.confirm(payload["confirmation_id"], token=payload["token"])
+        self.assertEqual(job.version_label, "CIFAR100_seed44_baseline")
+        persisted = self.runner.get_job(job.id)
+        self.assertEqual(persisted.version_label, "CIFAR100_seed44_baseline")
+        metadata = json.loads((Path(job.staging_path) / "kernel-metadata.json").read_text())
+        self.assertNotIn("version_name", metadata)
+        self.assertNotIn("versionName", metadata)
+
+    def test_version_label_validation(self):
+        with self.assertRaisesRegex(ControllerError, "50 characters or fewer"):
+            self.controller.prepare(self.entry.notebook_id, version_label="x" * 51)
+        with self.assertRaisesRegex(ControllerError, "control characters"):
+            self.controller.prepare(self.entry.notebook_id, version_label="bad\nlabel")
+
     def _mark_confirmation_recovery_required(self):
         payload = self.controller.prepare(self.entry.notebook_id)
         record = self.controller.get(payload["confirmation_id"])
@@ -466,10 +628,12 @@ class TestController(_Base):
 
     def test_manual_reconciliation_refuses_if_local_active_job_exists(self):
         payload = self._mark_confirmation_recovery_required()
+        expected_kernel_id = payload["preflight"]["kernel_id"]
+        expected_slug = expected_kernel_id.rsplit("/", 1)[-1]
         self.runner.save_job(JobRecord(
             id="job_uncertain", account_id=self.account.id, username="alice",
-            kernel_slug=self.entry.kernel_slug or "run", kernel_id="alice/run",
-            title="run", notebook_path=str(self.nb_path), staging_path="",
+            kernel_slug=expected_slug, kernel_id=expected_kernel_id,
+            title=expected_slug, notebook_path=str(self.nb_path), staging_path="",
             notebook_id=self.entry.notebook_id, status=JobStatus.UNKNOWN,
             status_uncertain=True,
         ))
@@ -514,13 +678,15 @@ class TestController(_Base):
             "400 Client Error: Bad Request for url: "
             "https://api.kaggle.com/v1/kernels.KernelsApiService/SaveKernel"
         )
+        expected_kernel_id = payload["preflight"]["kernel_id"]
+        expected_slug = expected_kernel_id.rsplit("/", 1)[-1]
         job = JobRecord(
             id="job_save_kernel_400",
             account_id=self.account.id,
             username="alice",
-            kernel_slug=self.entry.kernel_slug or "run",
-            kernel_id=f"alice/{self.entry.kernel_slug or 'run'}",
-            title="run",
+            kernel_slug=expected_slug,
+            kernel_id=expected_kernel_id,
+            title=expected_slug,
             notebook_path=str(self.nb_path),
             staging_path="",
             notebook_id=self.entry.notebook_id,
@@ -575,13 +741,15 @@ class TestController(_Base):
     def test_consumed_unknown_transport_error_cannot_be_reconciled_as_rejection(self):
         payload = self.controller.prepare(self.entry.notebook_id)
         cid = payload["confirmation_id"]
+        expected_kernel_id = payload["preflight"]["kernel_id"]
+        expected_slug = expected_kernel_id.rsplit("/", 1)[-1]
         job = JobRecord(
             id="job_transport_unknown",
             account_id=self.account.id,
             username="alice",
-            kernel_slug=self.entry.kernel_slug or "run",
-            kernel_id=f"alice/{self.entry.kernel_slug or 'run'}",
-            title="run",
+            kernel_slug=expected_slug,
+            kernel_id=expected_kernel_id,
+            title=expected_slug,
             notebook_path=str(self.nb_path),
             staging_path="",
             notebook_id=self.entry.notebook_id,

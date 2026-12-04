@@ -465,7 +465,7 @@ class TestBridge(Phase3Base):
         ref = f"bob/{bridge_dataset_slug(job)}"
         self.assertEqual(ref, "bob/kfleet-alice-prepare")
         self.assertIn(ref, pushed.dataset_sources)
-        self.assertNotIn(job.kernel_id, pushed.kernel_sources)      # private kernel: not attachable
+        self.assertNotIn(job.kernel_id, pushed.kernel_sources)      # cross-account outputs are bridged as datasets
         self.assertEqual(self.runner.get_job(job.id).status, JobStatus.DOWNLOADED)
         self.assertEqual(self.kaggle.datasets[ref][0]["entries"], {"out.txt": True})
 

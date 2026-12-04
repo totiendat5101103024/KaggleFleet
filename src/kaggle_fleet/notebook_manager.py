@@ -133,7 +133,9 @@ class NotebookManager:
         cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", stem).strip("-").lower()
         if not cleaned:
             raise ValueError("Notebook filename/title must contain ASCII letters or digits.")
-        return cleaned[:68]
+        # Kaggle kernel slugs are limited to 50 characters. Keep the
+        # filename/title normalization aligned with validate_slug().
+        return cleaned[:50].rstrip("-")
 
     @staticmethod
     def derive_title(filename: str, first_header: str | None = None) -> str:
@@ -286,7 +288,7 @@ class NotebookManager:
             "code_file": notebook_path.name,
             "language": "python",
             "kernel_type": "notebook",
-            "is_private": "true",
+            "is_private": "false",
             "enable_gpu": "true" if is_gpu else "false",
             "enable_tpu": "true" if is_tpu else "false",
             "enable_internet": "true" if options.enable_internet else "false",

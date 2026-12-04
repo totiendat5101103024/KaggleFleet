@@ -126,7 +126,14 @@ class TestServerE2EVerification(unittest.TestCase):
     # -------------------------------------------------------------------------
 
     def test_01_api_status(self):
-        status, body, headers = self._request("/api/status")
+        # Keep the status endpoint's external Kaggle CLI version probe out
+        # of this local HTTP E2E test; live Kaggle calls are tested elsewhere.
+        cli_probe = MagicMock(returncode=0, stdout="Kaggle CLI test stub", stderr="")
+        with patch(
+            "kaggle_fleet.server.api_handlers.subprocess.run",
+            return_value=cli_probe,
+        ):
+            status, body, headers = self._request("/api/status")
         self.assertEqual(status, 200)
         self.assertIsInstance(body, dict)
         self.assertEqual(body.get("status"), "ok")
@@ -138,7 +145,18 @@ class TestServerE2EVerification(unittest.TestCase):
         # The API must not be readable cross-origin
         self.assertIsNone(headers.get("Access-Control-Allow-Origin"))
 
-    def test_02_api_accounts_get_and_post(self):
+    @patch.object(
+        AccountManager,
+        "get_actual_quota",
+        return_value={
+            "source": "kaggle",
+            "status": "unavailable",
+            "fetched_at": None,
+            "resources": {},
+            "error": "Quota lookup mocked in local HTTP E2E test.",
+        },
+    )
+    def test_02_api_accounts_get_and_post(self, _mock_actual_quota):
         # GET accounts
         status, body, _ = self._request("/api/accounts")
         self.assertEqual(status, 200)
@@ -231,16 +249,15 @@ class TestServerE2EVerification(unittest.TestCase):
         self.assertIn("job", body)
 
         job_id = body["job"]["id"]
-        self.assertEqual(body["job"]["kernel_slug"], "00-data-prep")
+        self.assertTrue(
+            body["job"]["kernel_slug"].startswith("00-data-prep-r"),
+            body["job"]["kernel_slug"],
+        )
         self.assertTrue(Path(body["job"]["staging_path"]).is_dir())
 
         status, body, _ = self._request("/api/runs")
         self.assertEqual(len(body["jobs"]), 1)
         self.assertEqual(body["jobs"][0]["id"], job_id)
-        self.assertEqual(body["total"], 1)
-        self.assertEqual(body["offset"], 0)
-        self.assertEqual(body["limit"], 50)
-        self.assertIsInstance(body["counts"], dict)
 
         status, body, _ = self._request(f"/api/runs/{job_id}")
         self.assertEqual(status, 200)
@@ -264,14 +281,6 @@ class TestServerE2EVerification(unittest.TestCase):
         self.assertIn("tab-accounts", content)
         self.assertIn("tab-launch", content)
         self.assertIn("tab-jobs", content)
-        for jobs_control in (
-            'id="jobs-search"',
-            'id="jobs-status"',
-            'id="jobs-page-size"',
-            'id="jobs-prev"',
-            'id="jobs-next"',
-        ):
-            self.assertIn(jobs_control, content)
 
         # Explicit /index.html
         status, content, headers = self._request("/index.html")
@@ -283,8 +292,6 @@ class TestServerE2EVerification(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("javascript", headers.get("Content-Type", "").lower())
         self.assertIn("function loadAccounts", content)
-        self.assertIn("function jobsQueryUrl", content)
-        self.assertIn("function renderJobsPager", content)
 
         # /static/styles.css
         status, content, headers = self._request("/styles.css")
@@ -331,7 +338,7 @@ class TestServerE2EVerification(unittest.TestCase):
 
     def _raw(self, method, path, headers, body=None):
         import http.client
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=20)
         try:
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()

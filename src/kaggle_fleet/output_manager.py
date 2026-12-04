@@ -142,6 +142,39 @@ class ZipOutputManager:
         self.storage = storage or runner.storage
         self.adapter = adapter or CliOutputAdapter(runner)
 
+    # -- destinations ------------------------------------------------------
+    def default_destination_dir(self, job_id: str, *, create: bool = False) -> Path:
+        """Return this run's output folder, refusing paths outside outputs_dir."""
+        job = self._job(job_id)
+        root = Path(self.runner.outputs_dir).expanduser()
+        root_abs = Path(os.path.abspath(root))
+        if root_abs.is_symlink():
+            raise OutputError("The configured outputs directory is a symbolic link.")
+
+        preferred = Path(job.download_dir).expanduser() if job.download_dir else root_abs / job.kernel_slug
+        if not preferred.is_absolute():
+            preferred = root_abs / preferred
+        destination = Path(os.path.abspath(preferred))
+        try:
+            destination.relative_to(root_abs)
+        except ValueError:
+            raise OutputError(
+                "The run's configured output directory is outside KaggleFleet outputs_dir."
+            ) from None
+
+        current = destination
+        while current != root_abs:
+            if current.is_symlink():
+                raise OutputError(
+                    f"Refusing a symbolic link in the output destination: {current}"
+                )
+            current = current.parent
+        if destination.exists() and not destination.is_dir():
+            raise OutputError("The run's output destination exists but is not a directory.")
+        if create:
+            destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return destination
+
     # -- listing -----------------------------------------------------------
     def list_outputs(
         self, job_id: str, version: str | int | None = None
@@ -168,6 +201,7 @@ class ZipOutputManager:
                 else "operator_selected"
             ),
             "source": "adapter",
+            "destination_directory": str(self.default_destination_dir(job_id)),
             "supported": bool(remote),
             "listing_error": None if remote else "No output files were returned for this version.",
             "outputs": [o.to_dict() for o in remote],

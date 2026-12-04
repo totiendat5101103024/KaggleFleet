@@ -128,6 +128,7 @@ class RunOptions:
     strip_outputs: bool = False
     force: bool = False
     params: dict[str, Any] = field(default_factory=dict)   # injected into the staged notebook
+    version_label: str | None = None  # KaggleFleet display label; not sent to Kaggle
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -139,6 +140,7 @@ class RunOptions:
             account_id=data.get("account_id"),
             title=data.get("title"),
             slug=data.get("slug"),
+            version_label=data.get("version_label"),
             accelerator=data.get("accelerator", "NvidiaTeslaT4"),
             enable_gpu=data.get("enable_gpu", True),
             enable_tpu=data.get("enable_tpu", False),
@@ -214,6 +216,7 @@ class JobRecord:
     run_origin: str = "kagglefleet"
     # Normalized Kaggle lastRunTime used to bind external status/log/output reads.
     external_run_key: str | None = None
+    version_label: str | None = None  # KaggleFleet display label; not sent to Kaggle
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -229,6 +232,7 @@ class JobRecord:
             title=data.get("title", ""),
             notebook_path=data.get("notebook_path", ""),
             staging_path=data.get("staging_path", ""),
+            version_label=data.get("version_label"),
             accelerator=data.get("accelerator", "NvidiaTeslaT4"),
             enable_gpu=data.get("enable_gpu", True),
             enable_internet=data.get("enable_internet", True),

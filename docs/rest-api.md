@@ -54,6 +54,19 @@ The Experiment Controller uses a two-step flow. `POST /api/runs` is disabled (41
 | POST | `/api/confirmations/:id/cancel` | `{}` | Cancel an unconsumed pending confirmation |
 | POST | `/api/confirmations/:id/reconcile` | See below | Manually resolve an ambiguous outcome; this never submits a run |
 
+The `/api/preflight` body uses the `RunOptions` fields: `notebook`, `account_id`,
+`title`, optional `slug`, `accelerator`, accelerator/network flags, source lists,
+`params`, and optional `version_label`. `title` names the Kaggle kernel;
+`slug` is normally generated from it. `version_label` is a KaggleFleet-local
+display label of at most 50 characters. It is persisted with the Job and shown
+in Jobs/notifications, but it is not sent to Kaggle and does not set Kaggle.com's
+official Version Name. See [Version Labels](version-labels.md).
+
+**Visibility warning:** Save & Run All submissions created through KaggleFleet
+are configured as Public on Kaggle. Do not submit credentials, API keys, private
+datasets, confidential code or sensitive outputs.
+
+
 A `202` response from `confirm` means the result is uncertain. Do not retry. Inspect the exact kernel's Kaggle version history. If no run was created, the operator can send:
 
 ```json

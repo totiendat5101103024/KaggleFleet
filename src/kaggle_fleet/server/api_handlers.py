@@ -1084,6 +1084,7 @@ class ApiDispatcher:
                 max_runtime=max_runtime,
                 title=body.get("title"),
                 slug=body.get("slug"),
+                version_label=body.get("version_label"),
                 enable_internet=boolean_field("enable_internet", True),
                 strip_outputs=boolean_field("strip_outputs", False),
                 auto_download=boolean_field("auto_download", False),
@@ -1397,9 +1398,13 @@ class ApiDispatcher:
                 return 405, {"error": "Method Not Allowed"}
             zip_name = (body.get("zip") or "").strip()
             destination = (body.get("destination") or "").strip()
-            if not zip_name or not destination:
-                return 400, {"error": "Both 'zip' and 'destination' are required"}
+            if not zip_name:
+                return 400, {"error": "'zip' is required"}
             try:
+                if not destination:
+                    destination = str(
+                        self.output_manager.default_destination_dir(job_id, create=True)
+                    )
                 result = self.output_manager.download_zip(
                     job_id,
                     zip_name,

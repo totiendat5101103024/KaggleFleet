@@ -1354,7 +1354,7 @@ def _write_or_print(args: argparse.Namespace, text: str, fmt: str, data: dict[st
 
 def _send_report(args: argparse.Namespace, runner: KaggleRunner, message: str,
                  job: Any = None) -> list[dict[str, Any]]:
-    from .notifications import NotificationEvent
+    from .notifications import NotificationEvent, job_version_context
 
     if not runner.notifier:
         raise ValueError("No notification channel is configured (see `kfleet notify`).")
@@ -1362,7 +1362,8 @@ def _send_report(args: argparse.Namespace, runner: KaggleRunner, message: str,
         event_type="RUN_REPORT", message=message,
         job_id=job.id if job else None, kernel_slug=job.kernel_slug if job else None,
         username=job.username if job else None,
-        kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}" if job else None), force=True)
+        kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}" if job else None,
+        **(job_version_context(job) if job else {})), force=True)
 
 
 def cmd_report_run(args: argparse.Namespace, runner: KaggleRunner) -> int:

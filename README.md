@@ -44,6 +44,8 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 - **Keep your notebooks local.** Edit in your own editor and git repo; KaggleFleet stages and pushes them as Kaggle kernels.
 - **One machine, many co-author accounts.** Each Kaggle account lives in its own credential sandbox, so runs can go to different accounts at the same time without leaking into each other.
 - **Push, watch, collect.** Pick an account and accelerator (T4, P100, TPU or CPU), push, follow status and logs, and download the outputs when the run finishes.
+- **Experiment-aware launches.** Use the Preflight review, inject run parameters, set a Kernel title and optional Version Label, and run distinct seed/configuration variants of the same notebook as separate Jobs.
+- **Version-aware notifications.** Telegram and Discord-compatible webhooks include the confirmed Kaggle version and optional KaggleFleet Version Label across the run lifecycle.
 - **A web panel for the team.** Accounts, approximate GPU hours used per account this week, live job status, logs, and one-click launches.
 - **Built for AI agents.** Every CLI command has `--json` output and meaningful exit codes, and [`AGENTS.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/AGENTS.md) documents the workflow for coding agents.
 - **No runtime dependencies** besides the official `kaggle` CLI. The tool itself is pure Python standard library.
@@ -56,6 +58,8 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 > KaggleFleet is for **teams of real people**, each using **their own** Kaggle account with their consent
 > (for example co-authors on a paper). Kaggle's [Terms of Use](https://www.kaggle.com/terms) allow one account
 > per person. Do not create extra accounts to get more GPU quota. KaggleFleet is not affiliated with Kaggle or Google.
+>
+> **Visibility:** notebooks pushed through Save & Run All are configured as **Public**. Never submit credentials, API keys, private datasets, confidential code or sensitive outputs.
 
 ---
 
@@ -81,7 +85,7 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 
 ## Install
 
-You need Python 3.9 or newer on **Linux or macOS**. On Windows, use WSL.
+You need Python 3.9 or newer on **Linux or macOS**. On Windows, use WSL. For Windows setup, see [Windows (WSL 2)](docs/INSTALL_WINDOWS.md).
 
 ```bash
 pipx install "git+https://github.com/totiendat5101103024/KaggleFleet.git"  # recommended: isolated, puts `kfleet` on your PATH
@@ -92,6 +96,8 @@ pip install "git+https://github.com/totiendat5101103024/KaggleFleet.git"
 To pin a release, append `@v0.6.0` to the Git URL, for example `pipx install "git+https://github.com/totiendat5101103024/KaggleFleet.git@v0.6.0"`.
 
 This installs two commands, `kfleet` and its longer alias `kaggle-fleet`, and pulls in the official `kaggle` CLI.
+
+For the member installation walkthrough, see [README_SETUP.md](README_SETUP.md). For agent-assisted deployment, see [docs/AGENT_SERVER_SETUP.md](docs/AGENT_SERVER_SETUP.md). Version Label semantics are documented in [docs/version-labels.md](docs/version-labels.md).
 Browser sign-in (`kfleet account login`) requires Kaggle CLI 2.x. API-key accounts work with 1.7 and newer.
 
 Check your setup:

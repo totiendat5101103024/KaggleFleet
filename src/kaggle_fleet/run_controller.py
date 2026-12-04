@@ -18,6 +18,8 @@ Rules:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import secrets
 import uuid
@@ -34,9 +36,9 @@ from .models import (
     SourceMode,
     utc_now_iso,
 )
-from .preflight import Check, PreflightChecker
+from .preflight import Check, PreflightChecker, normalize_dataset_sources
 from .registry import NotebookRegistry
-from .source_manager import SourceManager
+from .source_manager import SourceManager, sha256_file
 from .notebook_manager import validate_params
 from .storage import StorageEngine
 
@@ -160,6 +162,7 @@ class SaveAndRunAllController:
         max_runtime: int | None = None,
         title: str | None = None,
         slug: str | None = None,
+        version_label: str | None = None,
         enable_internet: bool = True,
         competition_sources: list[str] | None = None,
         kernel_sources: list[str] | None = None,
@@ -199,6 +202,19 @@ class SaveAndRunAllController:
             raise ControllerError("enable_internet must be a boolean.")
         if not isinstance(auto_download, bool):
             raise ControllerError("auto_download must be a boolean.")
+        if version_label is not None:
+            if not isinstance(version_label, str):
+                raise ControllerError("version_label must be a string.")
+            version_label = version_label.strip() or None
+            if version_label and len(version_label) > 50:
+                raise ControllerError("Version label must be 50 characters or fewer.")
+            has_control_chars = version_label and any(
+                ord(ch) < 32 or ord(ch) == 127 for ch in version_label
+            )
+            if has_control_chars:
+                raise ControllerError(
+                    "Version label must not contain control characters."
+                )
         if auto_download:
             raise ControllerError(
                 "Automatic output download is not available in this Controller flow. "
@@ -220,6 +236,79 @@ class SaveAndRunAllController:
         if requested_slug is None and title:
             requested_slug = self.runner.notebook_manager.derive_slug(title)
 
+        # A local notebook is a reusable template, not the identity of one
+        # Kaggle execution. Give each distinct source/configuration its own
+        # title-linked kernel slug so different seeds and parameter sets can
+        # run concurrently without colliding on one Kaggle kernel.
+        variant_source_hash: str | None = None
+        default_title: str | None = None
+        effective_slug: str | None = None
+        effective_title: str | None = None
+        allow_parallel_variants = False
+        legacy_slug: str | None = None
+        try:
+            resolved_entry, resolved_path = self.preflight.resolve(notebook_ref)
+            selected_source = self.preflight.source_manager.choose_source(
+                resolved_entry, source_mode
+            )
+            if selected_source == SourceMode.LOCAL_WORKSPACE and resolved_path:
+                variant_source_hash = sha256_file(resolved_path)
+                source_info, _ = self.runner.notebook_manager.inspect_notebook(resolved_path)
+                default_title = source_info.title
+                allow_parallel_variants = True
+                # The Launch form pre-fills the notebook's default title. Treat
+                # that unchanged value as the default identity so Save & Run All
+                # still fingerprints each distinct configuration, even though
+                # the browser submitted a title. A deliberately edited title
+                # (for example, ``experiment_s44``) is an explicit run identity:
+                # derive its slug from the title and preserve it verbatim for
+                # Kaggle metadata and the Jobs display.
+                custom_title = bool(
+                    isinstance(title, str)
+                    and title.strip()
+                    and title.strip() != default_title
+                )
+                if slug is None and not custom_title:
+                    base_title = title or default_title
+                    base_slug = requested_slug or self.runner.notebook_manager.derive_slug(base_title)
+                    legacy_slug = base_slug
+                    effective_datasets = normalize_dataset_sources(
+                        resolved_entry, dataset_sources
+                    )
+                    variant = {
+                        "source_hash": variant_source_hash,
+                        "params": params,
+                        "accelerator": accelerator or "NvidiaTeslaT4",
+                        "enable_internet": enable_internet,
+                        "dataset_sources": effective_datasets,
+                        "competition_sources": competition_sources,
+                        "kernel_sources": kernel_sources,
+                        "model_sources": model_sources,
+                        "strip_outputs": strip_outputs,
+                        "max_runtime": max_runtime,
+                    }
+                    canonical = json.dumps(
+                        variant,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=True,
+                        allow_nan=False,
+                    ).encode("utf-8")
+                    variant_id = hashlib.sha256(canonical).hexdigest()[:10]
+                    # Default targets are namespaced by source/config. An
+                    # explicit custom title remains an explicit target and
+                    # still gets the normal exact-kernel collision guard.
+                    suffix = f"-r{variant_id}"
+                    prefix = base_slug[:50 - len(suffix)].rstrip("-")
+                    effective_slug = f"{prefix}{suffix}"
+                    effective_title = effective_slug
+                    requested_slug = effective_slug
+        except Exception:
+            # Let the normal preflight path report source/registry errors. A
+            # failed source resolution must not be hidden by variant handling.
+            variant_source_hash = None
+            allow_parallel_variants = False
+
         report = self.preflight.run(
             notebook_ref,
             account_id=account_id,
@@ -227,7 +316,20 @@ class SaveAndRunAllController:
             accelerator=accelerator,
             dataset_sources=dataset_sources,
             slug=requested_slug,
+            allow_parallel_variants=allow_parallel_variants,
+            legacy_slug=legacy_slug,
+            params=params,
         )
+
+        if (
+            variant_source_hash
+            and report.source is not None
+            and report.source.source_hash != variant_source_hash
+        ):
+            raise ControllerError(
+                "The notebook changed while preflight was being prepared. "
+                "Run preflight again so the kernel identity matches the confirmed source."
+            )
 
         if report.local_path and report.source_mode != SourceMode.KAGGLE_REMOTE:
             source_info, _ = self.runner.notebook_manager.inspect_notebook(report.local_path)
@@ -237,16 +339,18 @@ class SaveAndRunAllController:
                 report.kernel_id.rsplit("/", 1)[-1]
                 if report.kernel_id else "kaggle-notebook"
             )
-        # A custom slug without a title becomes its own title. Otherwise use
-        # the filename stem, unless the user explicitly supplied a title.
-        effective_title = title or (slug if slug else default_title)
-        effective_slug = requested_slug or self.runner.notebook_manager.derive_slug(effective_title)
+        # For local Save & Run All, the deterministic run variant becomes the
+        # Kaggle title/slug. Remote and legacy callers keep their normal target.
+        if effective_slug is None:
+            effective_title = title or (slug if slug else default_title)
+            effective_slug = requested_slug or self.runner.notebook_manager.derive_slug(effective_title)
 
         options = RunOptions(
             notebook=report.local_path or "",
             account_id=report.account_id,
             title=effective_title,
             slug=effective_slug,
+            version_label=version_label,
             accelerator=report.accelerator,
             enable_gpu=report.accelerator != "None",
             enable_tpu=report.accelerator.startswith("Tpu"),
@@ -681,11 +785,12 @@ class SaveAndRunAllController:
                         claimed_at = str(record.get("claimed_at") or "")
                         for raw_job in jobs:
                             candidate = JobRecord.from_dict(raw_job)
-                            same_target = bool(
-                                (record.get("kernel_id")
-                                 and candidate.kernel_id == record.get("kernel_id"))
-                                or (record.get("notebook_id")
-                                    and candidate.notebook_id == record.get("notebook_id"))
+                            same_target = self._same_target(
+                                record,
+                                {
+                                    "notebook_id": candidate.notebook_id,
+                                    "kernel_id": candidate.kernel_id,
+                                },
                             )
                             is_newer = bool(
                                 claimed_at and candidate.created_at
@@ -1303,12 +1408,13 @@ class SaveAndRunAllController:
 
     @staticmethod
     def _same_target(left: dict[str, Any], right: dict[str, Any]) -> bool:
+        left_kernel = str(left.get("kernel_id") or "").strip()
+        right_kernel = str(right.get("kernel_id") or "").strip()
+        if left_kernel and right_kernel:
+            return left_kernel == right_kernel
+        # Older records without a kernel id retain a fail-closed notebook fence.
         notebook_id = left.get("notebook_id")
-        kernel_id = left.get("kernel_id")
-        return bool(
-            (notebook_id and notebook_id == right.get("notebook_id"))
-            or (kernel_id and kernel_id == right.get("kernel_id"))
-        )
+        return bool(notebook_id and notebook_id == right.get("notebook_id"))
 
     @staticmethod
     def _job_is_active(job: JobRecord) -> bool:

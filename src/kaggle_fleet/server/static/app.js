@@ -13,11 +13,6 @@ const S = {
   notebooks: [],
   selectedNb: null,
   jobs: [],
-  jobsTotal: 0,
-  jobsCounts: {},
-  jobsPage: 0,
-  jobsPageSize: 25,
-  jobsStatus: "",
   logJobId: null,
   logSource: null,
   logText: "",
@@ -25,6 +20,9 @@ const S = {
   pipelines: [],
   openPipelines: new Set(),
   filesJobId: null,
+  remoteOutputsJobId: null,
+  remoteOutputsVersion: null,
+  remoteOutputsDestination: null,
   launchMode: "run",
   notify: null,
   editId: null,
@@ -638,6 +636,19 @@ function renderNotebooks() {
   }).join("");
 }
 
+function deriveKernelSlug(title) {
+  return String(title || "")
+    .replace(/[^a-zA-Z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase()
+    .slice(0, 50)
+    .replace(/-+$/g, "");
+}
+
+function updateKernelSlugFromTitle() {
+  $("f-slug").value = deriveKernelSlug($("f-title").value);
+}
+
 function selectNotebook(path) {
   const nb = S.notebooks.find((n) => (n.path || n.name) === path || n.name === path);
   if (!nb) return;
@@ -645,7 +656,7 @@ function selectNotebook(path) {
   S.selectedNb = key;
   $("f-notebook").value = key;
   $("f-title").value = nb.title;
-  $("f-slug").value = nb.slug;
+  updateKernelSlugFromTitle();
   $("launch-heading").textContent = nb.title;
   document.querySelectorAll(".nb").forEach((el) => el.classList.toggle("selected", el.dataset.nb === key));
 }
@@ -735,7 +746,11 @@ function launchBody(acc, auto) {
     auto_download: $("f-download").checked,
     strip_outputs: $("f-strip").checked,
     title: $("f-title").value.trim() || undefined,
-    slug: $("f-slug").value.trim() || undefined,
+    version_label: S.launchMode === "run" ? ($("f-version-label").value.trim() || undefined) : undefined,
+    // Save & Run All derives the kernel slug server-side. Omitting the
+    // prefilled slug lets the controller distinguish a default title from
+    // an intentional custom title and preserve automatic config fingerprints.
+    slug: S.launchMode === "run" ? undefined : ($("f-slug").value.trim() || undefined),
     dataset_sources: csv("f-datasets"),
     competition_sources: csv("f-competitions"),
     kernel_sources: csv("f-kernels"),
@@ -819,7 +834,7 @@ function showReview(payload, requestBody) {
       const cls = status === "pass" ? "ok" : status === "fail" ? "bad" : "warn";
       return `<div class="review-check">
         <span class="badge ${cls}">${esc(status)}</span>
-        <span>${esc(check.name || "check")}: ${esc(check.message || "")}</span>
+        <span>${esc(check.name || "check")}: ${esc(check.detail || check.message || "")}</span>
       </div>`;
     }).join("")
     : `<p class="muted small">No individual preflight checks were returned.</p>`;
@@ -1297,41 +1312,20 @@ function renderJobsFilter() {
   sel.value = prev;
 }
 
-function jobsQueryUrl() {
-  const params = new URLSearchParams({
-    limit: String(S.jobsPageSize),
-    offset: String(S.jobsPage * S.jobsPageSize),
-  });
-  const account = $("jobs-filter").value;
-  const search = $("jobs-search").value.trim();
-  if (account) params.set("account", account);
-  if (search) params.set("q", search);
-  if (S.jobsStatus) params.set("status", S.jobsStatus);
-  return "/api/runs?" + params.toString();
-}
-
 async function loadJobs({ refreshStatuses = false } = {}) {
   try {
-    const url = jobsQueryUrl();
+    const filter = $("jobs-filter").value;
+    const url = "/api/runs?limit=100" +
+      (filter ? "&account=" + encodeURIComponent(filter) : "");
+
     let d = await api(url);
-    S.jobsTotal = Number.isFinite(d.total) ? d.total : (d.jobs || []).length;
-    S.jobsCounts = d.counts || {};
-
-    // A changed filter may make the selected page fall beyond the final page.
-    if (S.jobsPage > 0 && !(d.jobs || []).length && S.jobsTotal > 0) {
-      S.jobsPage = Math.max(0, Math.ceil(S.jobsTotal / S.jobsPageSize) - 1);
-      return loadJobs({ refreshStatuses });
-    }
-
     S.jobs = d.jobs || [];
     renderJobs();
 
     if (refreshStatuses) {
       const checked = await refreshLiveStatuses({ reload: false });
       if (checked > 0) {
-        d = await api(jobsQueryUrl());
-        S.jobsTotal = Number.isFinite(d.total) ? d.total : (d.jobs || []).length;
-        S.jobsCounts = d.counts || {};
+        d = await api(url);
         S.jobs = d.jobs || [];
         renderJobs();
         loadAccounts();
@@ -1342,46 +1336,15 @@ async function loadJobs({ refreshStatuses = false } = {}) {
   }
 }
 
-function renderJobsPager() {
-  const counts = S.jobsCounts || {};
-  const sum = (statuses) => statuses.reduce((total, status) => total + (counts[status] || 0), 0);
-  const all = Object.values(counts).reduce((total, count) => total + count, 0);
-  const groups = {
-    all,
-    active: sum(ACTIVE_STATES),
-    succeeded: sum(["COMPLETE", "DOWNLOADED"]),
-    ERROR: sum(["ERROR"]),
-    CANCELLED: sum(["CANCELLED"]),
-  };
-  document.querySelectorAll("#jobs-status [data-count]").forEach((element) => {
-    element.textContent = groups[element.dataset.count] || 0;
-  });
-
-  const activeCount = groups.active;
-  const activeBadge = $("active-jobs-count");
-  activeBadge.textContent = activeCount;
-  activeBadge.classList.toggle("hidden", !activeCount);
-
-  const pages = Math.max(1, Math.ceil(S.jobsTotal / S.jobsPageSize));
-  const start = S.jobsTotal ? S.jobsPage * S.jobsPageSize + 1 : 0;
-  const end = S.jobsPage * S.jobsPageSize + S.jobs.length;
-  $("jobs-range").textContent = S.jobsTotal
-    ? `${start}–${end} of ${S.jobsTotal} · page ${S.jobsPage + 1}/${pages}`
-    : "0 jobs";
-  $("jobs-prev").disabled = S.jobsPage <= 0;
-  $("jobs-next").disabled = S.jobsPage + 1 >= pages;
-}
-
 function renderJobs() {
-  renderJobsPager();
+  const active = S.jobs.filter((j) => ACTIVE_STATES.includes(j.status)).length;
+  const count = $("active-jobs-count");
+  count.textContent = active;
+  count.classList.toggle("hidden", !active);
+
   const body = $("jobs-body");
   if (!S.jobs.length) {
-    const filtered = Boolean(
-      S.jobsStatus || $("jobs-search").value.trim() || $("jobs-filter").value
-    );
-    body.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:40px" class="muted">${
-      filtered ? "No jobs match these filters." : "No jobs yet. Launch a notebook to see it here."
-    }</td></tr>`;
+    body.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:40px" class="muted">No jobs yet. Launch a notebook to see it here.</td></tr>`;
     return;
   }
   body.innerHTML = S.jobs.map((j) => {
@@ -1398,8 +1361,9 @@ function renderJobs() {
     const externalRun = j.run_origin === "external";
     const unresolved = j.status === "UNKNOWN" || Boolean(j.status_uncertain);
     const canReconcile = Boolean(j.reservation_id) && (unresolved || (operatorPinned && live));
+    const versionLabelSuffix = j.version_label ? ` (${esc(j.version_label)})` : "";
     const versionLabel = j.remote_version_after
-      ? `<div class="small faint">${operatorPinned ? "Operator-verified" : "Kaggle"} version ${esc(j.remote_version_after)}</div>`
+      ? `<div class="small faint">${operatorPinned ? "Operator-verified" : "Kaggle"} version ${esc(j.remote_version_after)}${versionLabelSuffix}</div>`
       : "";
     const latestOnlyBlocked = operatorPinned || unresolved;
     return `
@@ -1488,6 +1452,7 @@ async function jobAction(action, id, btn) {
   if (action === "reconcile") return openReconcile(id);
   if (action === "logs") return openLogs(id);
   if (action === "files") return openFiles(id);
+  if (action === "download") return openRemoteOutputs(id);
   let stopJob = null;
   if (action === "stop") {
     stopJob = S.jobs.find((j) => j.id === id);
@@ -1512,10 +1477,6 @@ async function jobAction(action, id, btn) {
     } else if (action === "status") {
       const d = await api(`/api/runs/${encodeURIComponent(id)}?refresh=true`);
       toast(`${d.job.kernel_slug}: ${d.job.status.toLowerCase()}`, "info");
-    } else if (action === "download") {
-      toast("Downloading outputs…", "info");
-      const d = await api(`/api/runs/${encodeURIComponent(id)}/download`, { method: "POST" });
-      toast("Saved to " + d.output_dir, "success");
     }
   } catch (e) {
     toast(e.message, "error");
@@ -1528,36 +1489,17 @@ async function jobAction(action, id, btn) {
 // Kaggle status is only fetched for jobs still in flight, and less often than
 // the local list, to stay well clear of API rate limits.
 async function refreshLiveStatuses({ reload = true } = {}) {
-  const params = new URLSearchParams({
-    limit: "6",
-    status: ACTIVE_STATES.filter((status) => status !== "UNKNOWN").join(","),
-  });
-  const account = $("jobs-filter").value;
-  const search = $("jobs-search").value.trim();
-  if (account) params.set("account", account);
-  if (search) params.set("q", search);
-
-  let live;
-  try {
-    const data = await api(`/api/runs?${params.toString()}`);
-    live = (data.jobs || []).filter((job) =>
-      ACTIVE_STATES.includes(job.status)
-      && job.status !== "UNKNOWN"
-      && !job.status_uncertain
-      && job.remote_version_source !== "operator_attestation"
-    );
-  } catch (e) {
-    // Preserve the legacy fallback if an older server does not expose filters.
-    live = S.jobs.filter((job) =>
-      ACTIVE_STATES.includes(job.status)
-      && job.status !== "UNKNOWN"
-      && !job.status_uncertain
-      && job.remote_version_source !== "operator_attestation"
-    ).slice(0, 6);
-  }
+  const live = S.jobs.filter((j) =>
+    ACTIVE_STATES.includes(j.status)
+    && j.status !== "UNKNOWN"
+    && !j.status_uncertain
+    && j.remote_version_source !== "operator_attestation"
+  ).slice(0, 6);
 
   await Promise.all(
-    live.map((job) => api(`/api/runs/${encodeURIComponent(job.id)}`).catch(() => null))
+    live.map((j) =>
+      api(`/api/runs/${encodeURIComponent(j.id)}`).catch(() => null)
+    )
   );
 
   if (live.length && reload) {
@@ -1673,6 +1615,114 @@ function toggleLive() {
   } else {
     stopLogStream();
     $("log-time").textContent = "Live view off";
+  }
+}
+
+// ----------------------------------------------------- remote Kaggle outputs
+function renderRemoteOutputsListing(listing, jobId) {
+  if (S.remoteOutputsJobId !== jobId) return;
+  S.remoteOutputsVersion = listing.remote_version;
+  S.remoteOutputsDestination = listing.destination_directory || "";
+  $("remote-outputs-version-input").value = listing.remote_version || "";
+  $("remote-outputs-version-fallback").classList.add("hidden");
+  $("remote-outputs-meta").textContent =
+    `Kaggle version ${listing.remote_version} · ${listing.outputs.length} output file(s)`;
+  $("remote-outputs-location").textContent =
+    `Selected ZIP files will be saved under: ${S.remoteOutputsDestination || "the job output directory"}`;
+  if (!listing.outputs.length) {
+    $("remote-outputs-list").innerHTML = `<p class="muted" style="padding:10px">${esc(listing.listing_error || "No output files were returned.")}</p>`;
+    return;
+  }
+  $("remote-outputs-list").innerHTML = listing.outputs.map((item) => {
+    const downloadable = Boolean(item.is_zip && !item.is_checkpoint);
+    const label = item.is_checkpoint ? "Checkpoint — not downloadable" :
+      item.is_zip ? "ZIP archive" : "Not a ZIP — not downloadable by this output backend";
+    const size = Number.isFinite(item.size_bytes) ? fmtSize(item.size_bytes) : "size unknown";
+    return `
+      <button type="button" data-output-zip="${downloadable ? esc(item.name) : ""}"
+        ${downloadable ? "" : "disabled"} title="${downloadable ? "Download this ZIP from the exact Kaggle version" : esc(label)}">
+        ${icon(downloadable ? "download" : "file")}
+        <span class="fname">${esc(item.name)}</span>
+        <span class="fsize">${esc(size)} · ${esc(label)}</span>
+      </button>`;
+  }).join("");
+  if (listing.note) {
+    $("remote-outputs-meta").textContent += ` · ${listing.note}`;
+  }
+  if (!listing.zip_files || !listing.zip_files.length) {
+    $("remote-outputs-list").insertAdjacentHTML(
+      "afterbegin",
+      `<p class="muted" style="padding:10px">This run has no downloadable ZIP output. Non-ZIP files are shown for reference.</p>`
+    );
+  }
+}
+
+async function openRemoteOutputs(id) {
+  S.remoteOutputsJobId = id;
+  S.remoteOutputsVersion = null;
+  S.remoteOutputsDestination = null;
+  const job = jobById(id);
+  $("remote-outputs-job").textContent = job ? job.kernel_id : id;
+  $("remote-outputs-meta").textContent = "Loading the exact Kaggle version…";
+  $("remote-outputs-list").innerHTML = `<p class="muted" style="padding:10px">Loading output files…</p>`;
+  $("remote-outputs-location").textContent = "";
+  $("remote-outputs-version-input").value = job?.remote_version_after || job?.output_version_selected || "";
+  $("remote-outputs-version-fallback").classList.add("hidden");
+  openModal("remote-outputs-modal");
+  try {
+    const listing = await api(`/api/runs/${encodeURIComponent(id)}/outputs`);
+    renderRemoteOutputsListing(listing, id);
+  } catch (error) {
+    if (S.remoteOutputsJobId !== id) return;
+    $("remote-outputs-meta").textContent = error.message;
+    $("remote-outputs-list").innerHTML = `<p class="muted" style="padding:10px">${esc(error.message)}</p>`;
+    if (/exact Kaggle version is not recorded/i.test(error.message)) {
+      $("remote-outputs-version-fallback").classList.remove("hidden");
+      $("remote-outputs-location").textContent =
+        "This older run has no recorded push version. Open the run on Kaggle and enter its exact version number; KaggleFleet will not guess the latest version.";
+    }
+  }
+}
+
+async function loadRemoteOutputsVersion(button) {
+  const id = S.remoteOutputsJobId;
+  const version = $("remote-outputs-version-input").value.trim();
+  if (!id) return;
+  if (!/^[1-9][0-9]*$/.test(version)) {
+    return toast("Enter a positive exact Kaggle version number.", "error");
+  }
+  if (button) button.disabled = true;
+  try {
+    const listing = await api(
+      `/api/runs/${encodeURIComponent(id)}/outputs?version=${encodeURIComponent(version)}`
+    );
+    renderRemoteOutputsListing(listing, id);
+  } catch (error) {
+    $("remote-outputs-meta").textContent = error.message;
+    $("remote-outputs-list").innerHTML = `<p class="muted" style="padding:10px">${esc(error.message)}</p>`;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function downloadRemoteZip(name, button) {
+  const id = S.remoteOutputsJobId;
+  const version = S.remoteOutputsVersion;
+  if (!id || !version || !name) return;
+  if (button) button.disabled = true;
+  try {
+    const result = await api(`/api/runs/${encodeURIComponent(id)}/download-zip`, {
+      method: "POST",
+      body: { zip: name, version },
+    });
+    const record = result.record || {};
+    const localPath = record.local_file_path || name;
+    toast(`Downloaded ${name} to ${localPath}`, "success");
+    $("remote-outputs-location").textContent = `Saved: ${localPath}`;
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    if (button) button.disabled = false;
   }
 }
 
@@ -1936,6 +1986,7 @@ document.addEventListener("click", (ev) => {
   if (t.hasAttribute("data-close")) return closeModal(t.closest(".modal-bg").id);
   if (t.dataset.acc) return accountAction(t.dataset.acc, t.dataset.id, t);
   if (t.dataset.job) return jobAction(t.dataset.job, t.dataset.id, t);
+  if (t.dataset.outputZip) return downloadRemoteZip(t.dataset.outputZip, t);
   if (t.dataset.q) return queueAction(t.dataset.q, t.dataset.id, t);
   if (t.dataset.pl) return togglePipeline(t.dataset.pl);
   if (t.dataset.file) return previewFile(t.dataset.file);
@@ -1944,6 +1995,7 @@ document.addEventListener("click", (ev) => {
   if (t.dataset.nb) return selectNotebook(t.dataset.nb);
   if (t.dataset.auth) return setManualAuth(t.dataset.auth);
   switch (t.dataset.action) {
+    case "remote-outputs-load-version": return loadRemoteOutputsVersion(t);
     case "import": return importCredentials();
     case "rescan": return loadNotebooks();
     case "set-notebooks-dir": return setNotebooksDirectory();
@@ -1979,45 +2031,11 @@ document.addEventListener("DOMContentLoaded", () => {
   $("launch-form").addEventListener("submit", submitLaunch);
   $("reconcile-form").addEventListener("submit", submitReconciliation);
   $("f-notebook").addEventListener("change", (e) => selectNotebook(e.target.value));
+  $("f-title").addEventListener("input", updateKernelSlugFromTitle);
   $("f-account").addEventListener("change", updateAccountHint);
   $("f-accel").addEventListener("change", (e) =>
     $("p100-note").classList.toggle("hidden", e.target.value !== "NvidiaTeslaP100"));
-  $("jobs-filter").addEventListener("change", () => {
-    S.jobsPage = 0;
-    loadJobs({ refreshStatuses: true });
-  });
-  $("jobs-page-size").addEventListener("change", () => {
-    S.jobsPageSize = Math.max(1, Number($("jobs-page-size").value) || 25);
-    S.jobsPage = 0;
-    loadJobs();
-  });
-  $("jobs-search").addEventListener("input", () => {
-    clearTimeout(S.timers.jobsSearch);
-    S.timers.jobsSearch = setTimeout(() => {
-      S.jobsPage = 0;
-      loadJobs();
-    }, 250);
-  });
-  $("jobs-status").addEventListener("click", (event) => {
-    const button = event.target.closest("button[data-status]");
-    if (!button) return;
-    S.jobsStatus = button.dataset.status || "";
-    S.jobsPage = 0;
-    $("jobs-status").querySelectorAll("button[data-status]").forEach((item) => {
-      const selected = item === button;
-      item.classList.toggle("active", selected);
-      item.setAttribute("aria-pressed", selected ? "true" : "false");
-    });
-    loadJobs();
-  });
-  $("jobs-prev").addEventListener("click", () => {
-    S.jobsPage = Math.max(0, S.jobsPage - 1);
-    loadJobs();
-  });
-  $("jobs-next").addEventListener("click", () => {
-    S.jobsPage += 1;
-    loadJobs();
-  });
+  $("jobs-filter").addEventListener("change", () => loadJobs({ refreshStatuses: true }));
   $("nb-search").addEventListener("input", renderNotebooks);
   $("queue-all").addEventListener("change", loadQueue);
   $("edit-form").addEventListener("submit", submitEdit);

@@ -20,7 +20,12 @@ All notable changes to this project are documented here. The format follows
 - Discovery and Dashboard tracking for runs launched directly on Kaggle.com by enabled, valid linked accounts, with origin-aware status notifications and latest-run-safe logs/ZIP outputs.
 - Read-only Telegram Control Center with private-chat authorization, `/start` inline menu, status/runs/accounts/quota/logs/output commands, persistent update offsets, and inline action buttons on job notifications.
 
+- Editable Kernel titles with automatically generated, validated slugs; configuration fingerprints allow different seeds/parameters to use distinct Jobs while guarding against duplicate active configurations.
+- Optional KaggleFleet Version Labels (up to 50 characters) are persisted with Jobs and shown in the Jobs list and Telegram/webhook lifecycle notifications beside a confirmed Kaggle version. A Version Label is local KaggleFleet metadata, not Kaggle.com's official Version Name.
+- QUOTA_DIGEST uses Kaggle's actual GPU quota data and reports unavailable quota explicitly instead of substituting estimated fleet usage.
+
 ### Changed
+- Save & Run All submissions through KaggleFleet set the Kaggle notebook visibility to Public. Do not submit credentials, API keys, private datasets, confidential code or sensitive outputs.
 - Successful push acknowledgement is recorded as `SUBMITTED`; `RUNNING` now means
   Kaggle has confirmed execution. Worker and queue reconciliation poll acknowledged
   submissions before `started_at` is available.

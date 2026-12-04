@@ -184,7 +184,7 @@ class TestStagingAndMetadataValidity(unittest.TestCase):
         self.assertEqual(meta["code_file"], "00_data_prep.ipynb")
         self.assertEqual(meta["language"], "python")
         self.assertEqual(meta["kernel_type"], "notebook")
-        self.assertEqual(meta["is_private"], "true")
+        self.assertEqual(meta["is_private"], "false")
         self.assertEqual(meta["enable_gpu"], "true")
         self.assertEqual(meta["enable_tpu"], "false")
         self.assertEqual(meta["enable_internet"], "true")

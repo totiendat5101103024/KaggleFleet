@@ -293,7 +293,15 @@ class TestHttpServerAndApi(unittest.TestCase):
                 return e.code, raw.decode("utf-8")
 
     def test_api_status(self) -> None:
-        status, data = self._request("/api/status")
+        # Status probes the Kaggle CLI version. Stub that subprocess so this
+        # HTTP integration test stays deterministic and does not race the
+        # production 5-second CLI timeout under full-suite load.
+        cli_probe = MagicMock(returncode=0, stdout="Kaggle CLI test stub", stderr="")
+        with patch(
+            "kaggle_fleet.server.api_handlers.subprocess.run",
+            return_value=cli_probe,
+        ):
+            status, data = self._request("/api/status")
         self.assertEqual(status, 200)
         self.assertEqual(data["status"], "ok")
         self.assertIn("kaggle_cli", data)
@@ -302,7 +310,22 @@ class TestHttpServerAndApi(unittest.TestCase):
 
     def test_api_accounts_crud_and_switch(self) -> None:
         # GET /api/accounts
-        status, data = self._request("/api/accounts")
+        # Account listing includes live Kaggle quota. Keep this CRUD
+        # integration test independent of external Kaggle CLI/network calls.
+        mocked_quota = {
+            "source": "kaggle",
+            "status": "unavailable",
+            "fetched_at": None,
+            "resources": {},
+            "error": "Quota lookup mocked in HTTP CRUD test.",
+        }
+        with patch.object(
+            self.acc_mgr,
+            "get_actual_quota",
+            return_value=mocked_quota,
+        ):
+            status, data = self._request("/api/accounts")
+
         self.assertEqual(status, 200)
         self.assertEqual(len(data["accounts"]), 1)
 

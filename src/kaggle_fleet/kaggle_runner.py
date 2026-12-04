@@ -389,7 +389,7 @@ class KaggleRunner:
         if not self.notifier:
             return
         try:
-            from .notifications import NotificationEvent
+            from .notifications import NotificationEvent, job_version_context
 
             event = NotificationEvent(
                 event_type=event_type,
@@ -398,6 +398,7 @@ class KaggleRunner:
                 kernel_slug=job.kernel_slug,
                 username=job.username,
                 kernel_url=f"https://www.kaggle.com/code/{job.kernel_id}" if job.kernel_id else None,
+                **job_version_context(job),
             )
             event_id = hashlib.sha256(
                 f"{job.id}\0{event_type}".encode()
@@ -638,14 +639,10 @@ class KaggleRunner:
             )
 
         if job.submission_phase == "acknowledged":
-            version = (
-                f" Kaggle version {job.remote_version_after}."
-                if job.remote_version_after else ""
-            )
             self._notify_once(
                 "PUSHED",
                 job,
-                f"Kaggle accepted the notebook push for {job.kernel_id}.{version} "
+                f"Kaggle accepted the notebook push for {job.kernel_id}. "
                 "Waiting for Kaggle to schedule execution.",
             )
 
@@ -1020,13 +1017,14 @@ class KaggleRunner:
 
             for raw in jobs:
                 existing = JobRecord.from_dict(raw)
-                same_target = bool(
-                    (job.kernel_id and job.kernel_id == existing.kernel_id)
-                    or (
+                if job.kernel_id and existing.kernel_id:
+                    same_target = job.kernel_id == existing.kernel_id
+                else:
+                    # Fail closed for legacy records with no kernel identity.
+                    same_target = bool(
                         job.notebook_id
                         and job.notebook_id == existing.notebook_id
                     )
-                )
 
                 # Preserve 0.4.0's legacy same-kernel rerun behavior.
                 # Strict target fencing applies whenever either record belongs
@@ -1063,13 +1061,14 @@ class KaggleRunner:
                 ):
                     continue
 
-                same_target = bool(
-                    (job.kernel_id and job.kernel_id == confirmation.get("kernel_id"))
-                    or (
+                confirmation_kernel = str(confirmation.get("kernel_id") or "").strip()
+                if job.kernel_id and confirmation_kernel:
+                    same_target = job.kernel_id == confirmation_kernel
+                else:
+                    same_target = bool(
                         job.notebook_id
                         and job.notebook_id == confirmation.get("notebook_id")
                     )
-                )
                 if same_target:
                     raise ValueError(
                         f"Confirmation '{confirmation.get('confirmation_id')}' "
@@ -1214,6 +1213,7 @@ class KaggleRunner:
                 title=title,
                 notebook_path=nb_info.path,
                 staging_path=str(staging_path),
+                version_label=options.version_label,
                 accelerator=accelerator,
                 enable_gpu=options.enable_gpu,
                 enable_internet=options.enable_internet,
@@ -1531,7 +1531,7 @@ class KaggleRunner:
         is_tpu = str(job.accelerator).startswith("Tpu")
         expected_metadata_fields = {
             "id": job.kernel_id,
-            "is_private": "true",
+            "is_private": "false",
             "language": "python",
             "kernel_type": "notebook",
             "enable_gpu": "true" if job.enable_gpu and not is_tpu and job.accelerator != "None" else "false",
